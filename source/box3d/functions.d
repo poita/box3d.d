@@ -24,6 +24,11 @@ struct b3Recording;
 /// Opaque incremental replay player with a keyframe ring for O(interval) backward seek.
 struct b3RecPlayer;
 
+/// Opaque set of geometry the application supplies itself, such as a level's height field built
+/// from its own assets. A recording told about the set names that geometry by content hash
+/// instead of carrying its bytes, and a player given the same geometry fills it back in.
+struct b3GeometrySet;
+
 /// Summary of a recording, read once at open so a viewer can frame and label it.
 struct b3RecPlayerInfo
 {
@@ -332,6 +337,32 @@ void b3World_StartRecording(b3WorldId worldId, b3Recording* recording);
 /// @param worldId the world currently being recorded
 void b3World_StopRecording(b3WorldId worldId);
 
+/// Create an empty geometry set.
+/// @return a new set, owned by the caller
+b3GeometrySet* b3CreateGeometrySet();
+
+/// Destroy a geometry set. Recordings and players keep nothing from it once created or stopped.
+/// @param set may be NULL
+void b3DestroyGeometrySet(b3GeometrySet* set);
+
+/// Add a hull to the set. The set references the data, which must stay unchanged and alive
+/// until the set is destroyed. Adding the same geometry twice is harmless.
+void b3GeometrySet_AddHull(b3GeometrySet* set, const(b3HullData)* hull);
+
+/// Add a mesh to the set. See b3GeometrySet_AddHull.
+void b3GeometrySet_AddMesh(b3GeometrySet* set, const(b3MeshData)* mesh);
+
+/// Add a height field to the set. See b3GeometrySet_AddHull.
+void b3GeometrySet_AddHeightField(b3GeometrySet* set, const(b3HeightFieldData)* heightField);
+
+/// Leave the geometry in `set` out of this recording: when the recording stops, each registry
+/// entry whose bytes match geometry in the set is written as a reference (its kind, size and
+/// content hash) instead. Such a recording loads only through b3RecPlayer_CreateWithGeometry
+/// with the same geometry. The set is read when the recording stops and must be alive then.
+/// @param recording the recording handle
+/// @param set the geometry to leave out, or NULL to carry everything (the default)
+void b3Recording_SetExternalGeometry(b3Recording* recording, const(b3GeometrySet)* set);
+
 /// Save the recording buffer to a file. Returns true on success.
 /// @param recording the recording to save
 /// @param path file path to write
@@ -358,6 +389,14 @@ bool b3ValidateReplay(const(void)* data, int size, int workerCount);
 /// becomes a cross-thread determinism test. Adjustable later with b3RecPlayer_SetWorkerCount.
 /// @return a new player, or NULL on bad header or deserialization failure
 b3RecPlayer* b3RecPlayer_Create(const(void)* data, int size, int workerCount);
+
+/// Create a player for a recording that leaves geometry out (b3Recording_SetExternalGeometry),
+/// filling each reference from `set`. Geometry is copied, so the set may be destroyed once this
+/// returns. Returns NULL when a reference has no match in the set, or the matching data no longer
+/// hashes to the recorded content, as well as for every failure of b3RecPlayer_Create.
+/// @param set the geometry the recording references; NULL behaves as b3RecPlayer_Create
+b3RecPlayer* b3RecPlayer_CreateWithGeometry(const(void)* data, int size, int workerCount,
+        const(b3GeometrySet)* set);
 
 /// Destroy the player and free all memory. Restores the previous global length scale.
 void b3RecPlayer_Destroy(b3RecPlayer* player);

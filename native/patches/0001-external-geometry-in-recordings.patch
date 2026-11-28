@@ -1,0 +1,321 @@
+diff --git a/native/box3d/include/box3d/box3d.h b/native/box3d/include/box3d/box3d.h
+index 2275663..6b69ca6 100644
+--- a/native/box3d/include/box3d/box3d.h
++++ b/native/box3d/include/box3d/box3d.h
+@@ -291,6 +291,37 @@ B3_API void b3World_StartRecording( b3WorldId worldId, b3Recording* recording );
+ /// @param worldId the world currently being recorded
+ B3_API void b3World_StopRecording( b3WorldId worldId );
+ 
++/// Opaque set of geometry the application supplies itself, such as a level's height field built
++/// from its own assets. A recording told about the set names that geometry by content hash
++/// instead of carrying its bytes, and a player given the same geometry fills it back in.
++typedef struct b3GeometrySet b3GeometrySet;
++
++/// Create an empty geometry set.
++/// @return a new set, owned by the caller
++B3_API b3GeometrySet* b3CreateGeometrySet( void );
++
++/// Destroy a geometry set. Recordings and players keep nothing from it once created or stopped.
++/// @param set may be NULL
++B3_API void b3DestroyGeometrySet( b3GeometrySet* set );
++
++/// Add a hull to the set. The set references the data, which must stay unchanged and alive
++/// until the set is destroyed. Adding the same geometry twice is harmless.
++B3_API void b3GeometrySet_AddHull( b3GeometrySet* set, const b3HullData* hull );
++
++/// Add a mesh to the set. See b3GeometrySet_AddHull.
++B3_API void b3GeometrySet_AddMesh( b3GeometrySet* set, const b3MeshData* mesh );
++
++/// Add a height field to the set. See b3GeometrySet_AddHull.
++B3_API void b3GeometrySet_AddHeightField( b3GeometrySet* set, const b3HeightFieldData* heightField );
++
++/// Leave the geometry in `set` out of this recording: when the recording stops, each registry
++/// entry whose bytes match geometry in the set is written as a reference (its kind, size and
++/// content hash) instead. Such a recording loads only through b3RecPlayer_CreateWithGeometry
++/// with the same geometry. The set is read when the recording stops and must be alive then.
++/// @param recording the recording handle
++/// @param set the geometry to leave out, or NULL to carry everything (the default)
++B3_API void b3Recording_SetExternalGeometry( b3Recording* recording, const b3GeometrySet* set );
++
+ /// Save the recording buffer to a file. Returns true on success.
+ /// @param recording the recording to save
+ /// @param path file path to write
+@@ -332,6 +363,14 @@ typedef struct b3RecPlayerInfo
+ /// @return a new player, or NULL on bad header or deserialization failure
+ B3_API b3RecPlayer* b3RecPlayer_Create( const void* data, int size, int workerCount );
+ 
++/// Create a player for a recording that leaves geometry out (b3Recording_SetExternalGeometry),
++/// filling each reference from `set`. Geometry is copied, so the set may be destroyed once this
++/// returns. Returns NULL when a reference has no match in the set, or the matching data no longer
++/// hashes to the recorded content, as well as for every failure of b3RecPlayer_Create.
++/// @param set the geometry the recording references; NULL behaves as b3RecPlayer_Create
++B3_API b3RecPlayer* b3RecPlayer_CreateWithGeometry( const void* data, int size, int workerCount,
++												   const b3GeometrySet* set );
++
+ /// Destroy the player and free all memory. Restores the previous global length scale.
+ B3_API void b3RecPlayer_Destroy( b3RecPlayer* player );
+ 
+diff --git a/native/box3d/src/recording.c b/native/box3d/src/recording.c
+index 933449f..38db953 100644
+--- a/native/box3d/src/recording.c
++++ b/native/box3d/src/recording.c
+@@ -17,6 +17,7 @@
+ 
+ #include <limits.h>
+ #include <stddef.h>
++#include <string.h>
+ 
+ // Buffer helpers
+ 
+@@ -947,15 +948,106 @@ void b3RecInternTag( b3Recording* rec, uint64_t key, uint64_t id, const char* na
+ 	b3RecTagMap_insert( map, key, index );
+ }
+ 
++// Geometry sets
++
++b3GeometrySet* b3CreateGeometrySet( void )
++{
++	b3GeometrySet* set = (b3GeometrySet*)b3Alloc( sizeof( b3GeometrySet ) );
++	*set = (b3GeometrySet){ 0 };
++	return set;
++}
++
++void b3DestroyGeometrySet( b3GeometrySet* set )
++{
++	if ( set == NULL )
++	{
++		return;
++	}
++	if ( set->entries != NULL )
++	{
++		b3Free( set->entries, (size_t)set->capacity * sizeof( b3GeometrySetEntry ) );
++	}
++	b3Free( set, sizeof( b3GeometrySet ) );
++}
++
++// Hashed exactly as the registry interns the same geometry (b3RecInternHull and friends), so a set
++// entry and a registry entry for the same bytes agree on their content hash.
++static void b3GeometrySetAdd( b3GeometrySet* set, b3GeometryKind kind, const void* data, int byteCount )
++{
++	B3_ASSERT( set != NULL && data != NULL && byteCount > 0 );
++	uint64_t hash = b3Hash64Blob( (const uint8_t*)data, byteCount );
++	if ( b3GeometrySet_Find( set, kind, hash, byteCount ) != NULL )
++	{
++		return;
++	}
++	if ( set->count == set->capacity )
++	{
++		int newCap = set->capacity < 8 ? 8 : set->capacity * 2;
++		set->entries = (b3GeometrySetEntry*)b3GrowAlloc( set->entries, set->capacity * (int)sizeof( b3GeometrySetEntry ),
++														 newCap * (int)sizeof( b3GeometrySetEntry ) );
++		set->capacity = newCap;
++	}
++	set->entries[set->count++] = (b3GeometrySetEntry){ kind, hash, byteCount, (const uint8_t*)data };
++}
++
++void b3GeometrySet_AddHull( b3GeometrySet* set, const b3HullData* hull )
++{
++	b3GeometrySetAdd( set, b3_geometryHull, hull, hull->byteCount );
++}
++
++void b3GeometrySet_AddMesh( b3GeometrySet* set, const b3MeshData* mesh )
++{
++	b3GeometrySetAdd( set, b3_geometryMesh, mesh, mesh->byteCount );
++}
++
++void b3GeometrySet_AddHeightField( b3GeometrySet* set, const b3HeightFieldData* heightField )
++{
++	b3GeometrySetAdd( set, b3_geometryHeightField, heightField, heightField->byteCount );
++}
++
++const b3GeometrySetEntry* b3GeometrySet_Find( const b3GeometrySet* set, b3GeometryKind kind, uint64_t contentHash,
++											 int byteCount )
++{
++	if ( set == NULL )
++	{
++		return NULL;
++	}
++	for ( int i = 0; i < set->count; ++i )
++	{
++		const b3GeometrySetEntry* e = set->entries + i;
++		if ( e->kind == kind && e->contentHash == contentHash && e->byteCount == byteCount )
++		{
++			return e;
++		}
++	}
++	return NULL;
++}
++
++void b3Recording_SetExternalGeometry( b3Recording* recording, const b3GeometrySet* set )
++{
++	recording->externalGeometry = set;
++}
++
+ // Write the trailing registry block: u32 entryCount then per-entry { u8 kind, u32 byteCount, bytes },
+ // followed by the query-tag table { u32 tagCount, per-tag uu64 id, STR name }. A reader built before
+-// the tag table stops after the geometry entries and ignores the trailing tag bytes.
++// the tag table stops after the geometry entries and ignores the trailing tag bytes. An entry whose
++// bytes match the recording's external geometry is { u8 kind | B3_GEOMETRY_EXTERNAL, u32 byteCount,
++// u64 contentHash } instead, matched on content, so where the geometry sits in the registry and in
++// the set does not matter.
+ void b3RecWriteRegistry( b3Recording* rec )
+ {
+ 	b3RecW_U32( &rec->buffer, (uint32_t)rec->registry.count );
+ 	for ( int i = 0; i < rec->registry.count; ++i )
+ 	{
+ 		b3GeometryEntry* e = rec->registry.entries + i;
++		const b3GeometrySetEntry* ext = b3GeometrySet_Find( rec->externalGeometry, e->kind, e->contentHash, e->byteCount );
++		if ( ext != NULL && memcmp( ext->bytes, e->bytes, (size_t)e->byteCount ) == 0 )
++		{
++			b3RecW_U8( &rec->buffer, (uint8_t)( e->kind | B3_GEOMETRY_EXTERNAL ) );
++			b3RecW_U32( &rec->buffer, (uint32_t)e->byteCount );
++			b3RecW_U64( &rec->buffer, e->contentHash );
++			continue;
++		}
+ 		b3RecW_U8( &rec->buffer, (uint8_t)e->kind );
+ 		b3RecW_U32( &rec->buffer, (uint32_t)e->byteCount );
+ 		b3RecBufAppend( &rec->buffer, e->bytes, e->byteCount );
+diff --git a/native/box3d/src/recording.h b/native/box3d/src/recording.h
+index 9c8750c..e14832c 100644
+--- a/native/box3d/src/recording.h
++++ b/native/box3d/src/recording.h
+@@ -47,8 +47,10 @@ typedef struct b3World b3World;
+ 
+ // Minor tracks op-stream additions that keep the 48 byte header shape (e.g. the spatial query ops).
+ // Minor 2 added the QueryTag op and the interned query-tag table at the tail of the registry block.
++// Minor 3 added external registry entries (B3_GEOMETRY_EXTERNAL). A recording without any reads
++// as before; one with them needs a reader that knows them, and the geometry they name.
+ #define B3_REC_VERSION_MAJOR 2
+-#define B3_REC_VERSION_MINOR 2
++#define B3_REC_VERSION_MINOR 3
+ 
+ // File header, fixed 48 bytes, little-endian. Contains the registry locator so the player
+ // can load geometry before replaying any ops.
+@@ -90,6 +92,30 @@ typedef enum b3GeometryKind
+ 	b3_geometryCompound,
+ } b3GeometryKind;
+ 
++// Set on a registry entry's kind byte when the entry names geometry the reader supplies
++// (b3GeometrySet): { u8 kind | flag, u32 byteCount, u64 contentHash } with no bytes.
++#define B3_GEOMETRY_EXTERNAL 0x80u
++
++// One piece of application geometry in a b3GeometrySet, referenced, not owned.
++typedef struct b3GeometrySetEntry
++{
++	b3GeometryKind kind;
++	uint64_t contentHash;
++	int byteCount;
++	const uint8_t* bytes;
++} b3GeometrySetEntry;
++
++typedef struct b3GeometrySet
++{
++	b3GeometrySetEntry* entries;
++	int count;
++	int capacity;
++} b3GeometrySet;
++
++// The entry of `set` with this kind, size and content, or NULL.
++const b3GeometrySetEntry* b3GeometrySet_Find( const b3GeometrySet* set, b3GeometryKind kind, uint64_t contentHash,
++											 int byteCount );
++
+ // One entry per unique geometry blob. id == index in the entries array.
+ // hashNext chains entries that share a content hash so dedup stays exact under a hash collision,
+ // which the keyframe registry depends on to never grow during capture. B3_NULL_INDEX ends the chain.
+@@ -142,6 +168,9 @@ typedef struct b3Recording
+ 	// Union of world bounds over every recorded step, written at stop.
+ 	b3AABB accumulatedBounds;
+ 	bool haveBounds;
++
++	// Geometry written as external references rather than bytes (b3Recording_SetExternalGeometry).
++	const b3GeometrySet* externalGeometry;
+ } b3Recording;
+ 
+ // C type aliases per TAG, used in the X-macro codegen arg structs
+diff --git a/native/box3d/src/recording_replay.c b/native/box3d/src/recording_replay.c
+index f0537e0..02488f9 100644
+--- a/native/box3d/src/recording_replay.c
++++ b/native/box3d/src/recording_replay.c
+@@ -2351,9 +2351,25 @@ static void b3RecLoadTags( b3RecReader* rdr, const uint8_t* rp, const uint8_t* d
+ 	rdr->tagMap = map;
+ }
+ 
++// Free the bytes of slots [0, filled) and the slot array of `count`, on a failed load.
++static void b3RecFreeSlotRange( b3RegistrySlot* slots, uint32_t filled, uint32_t count )
++{
++	for ( uint32_t j = 0; j < filled; ++j )
++	{
++		if ( slots[j].bytes != NULL )
++		{
++			b3Free( slots[j].bytes, slots[j].byteCount > 0 ? (size_t)slots[j].byteCount : 1u );
++		}
++	}
++	b3Free( slots, (size_t)count * sizeof( b3RegistrySlot ) );
++}
++
+ // Load the trailing registry block and fill rdr->slots/slotCount, then the optional tag table.
++// An external entry is filled from `external`: the geometry there with its kind, size and
++// content hash, copied, and hashed again so data changed since it was added is refused.
+ // Returns true on success. On failure sets rdr->ok = false and returns false.
+-static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64_t registryOffset, uint64_t registryByteCount )
++static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64_t registryOffset, uint64_t registryByteCount,
++							const b3GeometrySet* external )
+ {
+ 	if ( registryOffset == 0 || registryByteCount == 0 )
+ 	{
+@@ -2417,6 +2433,34 @@ static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64
+ 		uint8_t kind = rp[0];
+ 		uint32_t byteCount = (uint32_t)rp[1] | ( (uint32_t)rp[2] << 8 ) | ( (uint32_t)rp[3] << 16 ) | ( (uint32_t)rp[4] << 24 );
+ 		rp += 5;
++		if ( ( kind & B3_GEOMETRY_EXTERNAL ) != 0 )
++		{
++			kind &= (uint8_t)~B3_GEOMETRY_EXTERNAL;
++			uint64_t hash = 0;
++			const b3GeometrySetEntry* ext = NULL;
++			if ( rp + 8 <= dataEnd && byteCount <= INT_MAX )
++			{
++				for ( int b = 0; b < 8; ++b )
++				{
++					hash |= (uint64_t)rp[b] << ( 8 * b );
++				}
++				rp += 8;
++				ext = b3GeometrySet_Find( external, (b3GeometryKind)kind, hash, (int)byteCount );
++			}
++			if ( ext == NULL || b3Hash64Blob( ext->bytes, ext->byteCount ) != hash )
++			{
++				printf( "b3ReplayFile: registry entry %u names geometry the player was not given\n", i );
++				b3RecFreeSlotRange( slots, i, count );
++				return false;
++			}
++			uint8_t* bytes = (uint8_t*)b3Alloc( (size_t)byteCount );
++			memcpy( bytes, ext->bytes, (size_t)byteCount );
++			slots[i].kind = (b3GeometryKind)kind;
++			slots[i].byteCount = (int)byteCount;
++			slots[i].bytes = bytes;
++			slots[i].live = NULL;
++			continue;
++		}
+ 		if ( rp + byteCount > dataEnd )
+ 		{
+ 			printf( "b3ReplayFile: registry entry %u bytes out of bounds\n", i );
+@@ -2676,6 +2720,11 @@ static b3WorldId b3RecPlayerCreateWorld( const b3RecPlayer* player )
+ }
+ 
+ b3RecPlayer* b3RecPlayer_Create( const void* data, int size, int workerCount )
++{
++	return b3RecPlayer_CreateWithGeometry( data, size, workerCount, NULL );
++}
++
++b3RecPlayer* b3RecPlayer_CreateWithGeometry( const void* data, int size, int workerCount, const b3GeometrySet* set )
+ {
+ 	if ( data == NULL || size < (int)sizeof( b3RecHeader ) )
+ 	{
+@@ -2779,7 +2828,7 @@ b3RecPlayer* b3RecPlayer_Create( const void* data, int size, int workerCount )
+ 	player->rdr.owner = player;
+ 
+ 	// Load the trailing geometry registry.
+-	if ( !b3RecLoadSlots( &player->rdr, copy, size, hdr.registryOffset, hdr.registryByteCount ) )
++	if ( !b3RecLoadSlots( &player->rdr, copy, size, hdr.registryOffset, hdr.registryByteCount, set ) )
+ 	{
+ 		b3DestroyWorld( worldId );
+ 		b3Free( copy, (size_t)size );

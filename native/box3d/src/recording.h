@@ -47,8 +47,10 @@ typedef struct b3World b3World;
 
 // Minor tracks op-stream additions that keep the 48 byte header shape (e.g. the spatial query ops).
 // Minor 2 added the QueryTag op and the interned query-tag table at the tail of the registry block.
+// Minor 3 added external registry entries (B3_GEOMETRY_EXTERNAL). A recording without any reads
+// as before; one with them needs a reader that knows them, and the geometry they name.
 #define B3_REC_VERSION_MAJOR 2
-#define B3_REC_VERSION_MINOR 2
+#define B3_REC_VERSION_MINOR 3
 
 // File header, fixed 48 bytes, little-endian. Contains the registry locator so the player
 // can load geometry before replaying any ops.
@@ -89,6 +91,30 @@ typedef enum b3GeometryKind
 	b3_geometryHeightField,
 	b3_geometryCompound,
 } b3GeometryKind;
+
+// Set on a registry entry's kind byte when the entry names geometry the reader supplies
+// (b3GeometrySet): { u8 kind | flag, u32 byteCount, u64 contentHash } with no bytes.
+#define B3_GEOMETRY_EXTERNAL 0x80u
+
+// One piece of application geometry in a b3GeometrySet, referenced, not owned.
+typedef struct b3GeometrySetEntry
+{
+	b3GeometryKind kind;
+	uint64_t contentHash;
+	int byteCount;
+	const uint8_t* bytes;
+} b3GeometrySetEntry;
+
+typedef struct b3GeometrySet
+{
+	b3GeometrySetEntry* entries;
+	int count;
+	int capacity;
+} b3GeometrySet;
+
+// The entry of `set` with this kind, size and content, or NULL.
+const b3GeometrySetEntry* b3GeometrySet_Find( const b3GeometrySet* set, b3GeometryKind kind, uint64_t contentHash,
+											 int byteCount );
 
 // One entry per unique geometry blob. id == index in the entries array.
 // hashNext chains entries that share a content hash so dedup stays exact under a hash collision,
@@ -142,6 +168,9 @@ typedef struct b3Recording
 	// Union of world bounds over every recorded step, written at stop.
 	b3AABB accumulatedBounds;
 	bool haveBounds;
+
+	// Geometry written as external references rather than bytes (b3Recording_SetExternalGeometry).
+	const b3GeometrySet* externalGeometry;
 } b3Recording;
 
 // C type aliases per TAG, used in the X-macro codegen arg structs

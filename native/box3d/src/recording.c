@@ -17,6 +17,7 @@
 
 #include <limits.h>
 #include <stddef.h>
+#include <string.h>
 
 // Buffer helpers
 
@@ -947,15 +948,106 @@ void b3RecInternTag( b3Recording* rec, uint64_t key, uint64_t id, const char* na
 	b3RecTagMap_insert( map, key, index );
 }
 
+// Geometry sets
+
+b3GeometrySet* b3CreateGeometrySet( void )
+{
+	b3GeometrySet* set = (b3GeometrySet*)b3Alloc( sizeof( b3GeometrySet ) );
+	*set = (b3GeometrySet){ 0 };
+	return set;
+}
+
+void b3DestroyGeometrySet( b3GeometrySet* set )
+{
+	if ( set == NULL )
+	{
+		return;
+	}
+	if ( set->entries != NULL )
+	{
+		b3Free( set->entries, (size_t)set->capacity * sizeof( b3GeometrySetEntry ) );
+	}
+	b3Free( set, sizeof( b3GeometrySet ) );
+}
+
+// Hashed exactly as the registry interns the same geometry (b3RecInternHull and friends), so a set
+// entry and a registry entry for the same bytes agree on their content hash.
+static void b3GeometrySetAdd( b3GeometrySet* set, b3GeometryKind kind, const void* data, int byteCount )
+{
+	B3_ASSERT( set != NULL && data != NULL && byteCount > 0 );
+	uint64_t hash = b3Hash64Blob( (const uint8_t*)data, byteCount );
+	if ( b3GeometrySet_Find( set, kind, hash, byteCount ) != NULL )
+	{
+		return;
+	}
+	if ( set->count == set->capacity )
+	{
+		int newCap = set->capacity < 8 ? 8 : set->capacity * 2;
+		set->entries = (b3GeometrySetEntry*)b3GrowAlloc( set->entries, set->capacity * (int)sizeof( b3GeometrySetEntry ),
+														 newCap * (int)sizeof( b3GeometrySetEntry ) );
+		set->capacity = newCap;
+	}
+	set->entries[set->count++] = (b3GeometrySetEntry){ kind, hash, byteCount, (const uint8_t*)data };
+}
+
+void b3GeometrySet_AddHull( b3GeometrySet* set, const b3HullData* hull )
+{
+	b3GeometrySetAdd( set, b3_geometryHull, hull, hull->byteCount );
+}
+
+void b3GeometrySet_AddMesh( b3GeometrySet* set, const b3MeshData* mesh )
+{
+	b3GeometrySetAdd( set, b3_geometryMesh, mesh, mesh->byteCount );
+}
+
+void b3GeometrySet_AddHeightField( b3GeometrySet* set, const b3HeightFieldData* heightField )
+{
+	b3GeometrySetAdd( set, b3_geometryHeightField, heightField, heightField->byteCount );
+}
+
+const b3GeometrySetEntry* b3GeometrySet_Find( const b3GeometrySet* set, b3GeometryKind kind, uint64_t contentHash,
+											 int byteCount )
+{
+	if ( set == NULL )
+	{
+		return NULL;
+	}
+	for ( int i = 0; i < set->count; ++i )
+	{
+		const b3GeometrySetEntry* e = set->entries + i;
+		if ( e->kind == kind && e->contentHash == contentHash && e->byteCount == byteCount )
+		{
+			return e;
+		}
+	}
+	return NULL;
+}
+
+void b3Recording_SetExternalGeometry( b3Recording* recording, const b3GeometrySet* set )
+{
+	recording->externalGeometry = set;
+}
+
 // Write the trailing registry block: u32 entryCount then per-entry { u8 kind, u32 byteCount, bytes },
 // followed by the query-tag table { u32 tagCount, per-tag uu64 id, STR name }. A reader built before
-// the tag table stops after the geometry entries and ignores the trailing tag bytes.
+// the tag table stops after the geometry entries and ignores the trailing tag bytes. An entry whose
+// bytes match the recording's external geometry is { u8 kind | B3_GEOMETRY_EXTERNAL, u32 byteCount,
+// u64 contentHash } instead, matched on content, so where the geometry sits in the registry and in
+// the set does not matter.
 void b3RecWriteRegistry( b3Recording* rec )
 {
 	b3RecW_U32( &rec->buffer, (uint32_t)rec->registry.count );
 	for ( int i = 0; i < rec->registry.count; ++i )
 	{
 		b3GeometryEntry* e = rec->registry.entries + i;
+		const b3GeometrySetEntry* ext = b3GeometrySet_Find( rec->externalGeometry, e->kind, e->contentHash, e->byteCount );
+		if ( ext != NULL && memcmp( ext->bytes, e->bytes, (size_t)e->byteCount ) == 0 )
+		{
+			b3RecW_U8( &rec->buffer, (uint8_t)( e->kind | B3_GEOMETRY_EXTERNAL ) );
+			b3RecW_U32( &rec->buffer, (uint32_t)e->byteCount );
+			b3RecW_U64( &rec->buffer, e->contentHash );
+			continue;
+		}
 		b3RecW_U8( &rec->buffer, (uint8_t)e->kind );
 		b3RecW_U32( &rec->buffer, (uint32_t)e->byteCount );
 		b3RecBufAppend( &rec->buffer, e->bytes, e->byteCount );
