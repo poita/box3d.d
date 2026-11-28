@@ -2351,9 +2351,25 @@ static void b3RecLoadTags( b3RecReader* rdr, const uint8_t* rp, const uint8_t* d
 	rdr->tagMap = map;
 }
 
+// Free the bytes of slots [0, filled) and the slot array of `count`, on a failed load.
+static void b3RecFreeSlotRange( b3RegistrySlot* slots, uint32_t filled, uint32_t count )
+{
+	for ( uint32_t j = 0; j < filled; ++j )
+	{
+		if ( slots[j].bytes != NULL )
+		{
+			b3Free( slots[j].bytes, slots[j].byteCount > 0 ? (size_t)slots[j].byteCount : 1u );
+		}
+	}
+	b3Free( slots, (size_t)count * sizeof( b3RegistrySlot ) );
+}
+
 // Load the trailing registry block and fill rdr->slots/slotCount, then the optional tag table.
+// An external entry is filled from `external`: the geometry there with its kind, size and
+// content hash, copied, and hashed again so data changed since it was added is refused.
 // Returns true on success. On failure sets rdr->ok = false and returns false.
-static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64_t registryOffset, uint64_t registryByteCount )
+static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64_t registryOffset, uint64_t registryByteCount,
+							const b3GeometrySet* external )
 {
 	if ( registryOffset == 0 || registryByteCount == 0 )
 	{
@@ -2417,6 +2433,34 @@ static bool b3RecLoadSlots( b3RecReader* rdr, const void* data, int size, uint64
 		uint8_t kind = rp[0];
 		uint32_t byteCount = (uint32_t)rp[1] | ( (uint32_t)rp[2] << 8 ) | ( (uint32_t)rp[3] << 16 ) | ( (uint32_t)rp[4] << 24 );
 		rp += 5;
+		if ( ( kind & B3_GEOMETRY_EXTERNAL ) != 0 )
+		{
+			kind &= (uint8_t)~B3_GEOMETRY_EXTERNAL;
+			uint64_t hash = 0;
+			const b3GeometrySetEntry* ext = NULL;
+			if ( rp + 8 <= dataEnd && byteCount <= INT_MAX )
+			{
+				for ( int b = 0; b < 8; ++b )
+				{
+					hash |= (uint64_t)rp[b] << ( 8 * b );
+				}
+				rp += 8;
+				ext = b3GeometrySet_Find( external, (b3GeometryKind)kind, hash, (int)byteCount );
+			}
+			if ( ext == NULL || b3Hash64Blob( ext->bytes, ext->byteCount ) != hash )
+			{
+				printf( "b3ReplayFile: registry entry %u names geometry the player was not given\n", i );
+				b3RecFreeSlotRange( slots, i, count );
+				return false;
+			}
+			uint8_t* bytes = (uint8_t*)b3Alloc( (size_t)byteCount );
+			memcpy( bytes, ext->bytes, (size_t)byteCount );
+			slots[i].kind = (b3GeometryKind)kind;
+			slots[i].byteCount = (int)byteCount;
+			slots[i].bytes = bytes;
+			slots[i].live = NULL;
+			continue;
+		}
 		if ( rp + byteCount > dataEnd )
 		{
 			printf( "b3ReplayFile: registry entry %u bytes out of bounds\n", i );
@@ -2677,6 +2721,11 @@ static b3WorldId b3RecPlayerCreateWorld( const b3RecPlayer* player )
 
 b3RecPlayer* b3RecPlayer_Create( const void* data, int size, int workerCount )
 {
+	return b3RecPlayer_CreateWithGeometry( data, size, workerCount, NULL );
+}
+
+b3RecPlayer* b3RecPlayer_CreateWithGeometry( const void* data, int size, int workerCount, const b3GeometrySet* set )
+{
 	if ( data == NULL || size < (int)sizeof( b3RecHeader ) )
 	{
 		printf( "b3RecPlayer_Create: recording too small\n" );
@@ -2779,7 +2828,7 @@ b3RecPlayer* b3RecPlayer_Create( const void* data, int size, int workerCount )
 	player->rdr.owner = player;
 
 	// Load the trailing geometry registry.
-	if ( !b3RecLoadSlots( &player->rdr, copy, size, hdr.registryOffset, hdr.registryByteCount ) )
+	if ( !b3RecLoadSlots( &player->rdr, copy, size, hdr.registryOffset, hdr.registryByteCount, set ) )
 	{
 		b3DestroyWorld( worldId );
 		b3Free( copy, (size_t)size );

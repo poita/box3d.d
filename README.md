@@ -218,12 +218,39 @@ Box3D keeps its serializer internal — its recording player uses it for seek
 keyframes — so these functions are this package's own thin wrapper over it,
 compiled from `native/box3d_ext/`, outside the vendored tree.
 
+## External geometry in recordings
+
+A recording carries every hull, mesh and height field its world uses. When the
+reader already has some of that geometry (a level's height field built from the
+game's own assets, say), leave it out:
+
+```d
+auto set = b3CreateGeometrySet();
+b3GeometrySet_AddHeightField(set, terrain);
+b3Recording_SetExternalGeometry(rec, set); // before b3World_StopRecording
+```
+
+Each registry entry whose bytes match geometry in the set is written as a
+reference: its kind, size and content hash. The reader builds its own set over
+the same geometry and opens the recording with
+`b3RecPlayer_CreateWithGeometry(data, size, workers, set)`, which copies the
+geometry in and refuses the recording if any reference has no match, or the
+match no longer hashes to the recorded content. Matching is by content, so the
+order geometry was created or added in does not matter. A recording with no
+external entries reads as before; one with them needs this build (recording
+format 2.3).
+
+This is a change to the vendored Box3D source itself, kept as
+`native/patches/0001-external-geometry-in-recordings.patch`, shaped to offer
+upstream.
+
 ## Updating the vendored Box3D
 
 The Box3D C source lives in `native/box3d` (`include/` + `src/` + a minimal
 `CMakeLists.txt`). The upstream commit is recorded in
 `native/box3d/COMMIT.txt`. To update, replace `include/` and `src/` from a newer
-Box3D checkout and re-generate any changed bindings. `native/box3d_ext/` holds this
+Box3D checkout, apply `native/patches/*.patch` in order (dropping any upstream
+has taken), and re-generate any changed bindings. `native/box3d_ext/` holds this
 package's additions (the snapshot wrapper); it includes Box3D's internal headers,
 so check it still builds against the new `src/`.
 
