@@ -37,9 +37,9 @@ jobs:
             label: macos-arm64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: dlang-community/setup-dlang@v1
+      - uses: dlang-community/setup-dlang@v2
         with:
           compiler: ldc-latest
 
@@ -53,7 +53,7 @@ jobs:
         # results are meaningless.
         run: dub run box3d:determinism -q -- --replay recording-${{ matrix.label }}.b3rec
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: determinism-${{ matrix.label }}
           path: |
@@ -66,7 +66,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
@@ -112,14 +112,14 @@ jobs:
             label: macos-arm64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: dlang-community/setup-dlang@v1
+      - uses: dlang-community/setup-dlang@v2
         with:
           compiler: ldc-latest
 
       - name: Fetch the Linux recording
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: determinism-linux-x64
 
