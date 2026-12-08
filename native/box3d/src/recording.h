@@ -137,6 +137,13 @@ typedef struct b3GeometryRegistry
 	int count;
 	int capacity;
 	void* dedupMap;
+
+	// Interning by address: geometry never changes once built, so a blob already interned from
+	// the same address, size and creation hash skips the copy, hash and compare. Open addressing,
+	// owned by recording.c.
+	void* ptrSlots;
+	int ptrCapacity;
+	int ptrCount;
 } b3GeometryRegistry;
 
 // Query tag from b3QueryFilter.

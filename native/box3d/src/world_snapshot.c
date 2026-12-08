@@ -29,6 +29,7 @@
 #include "box3d/collision.h"
 #include "box3d/types.h"
 
+#include <stddef.h>
 #include <string.h>
 
 // Snapshot image magic 'BNS3' and version
@@ -189,6 +190,27 @@ static bool b3SnapCheckCount( const b3SnapReader* r, int count, int memSize, int
 		}                                                                                                                        \
 	}                                                                                                                            \
 	while ( 0 )
+
+// A whole array of structs in one append, each element's userData (host wiring) then zeroed in
+// the written copy.
+static void b3SnapW_ArrayNoUserData( b3RecBuffer* buf, const void* data, int count, int elemSize, int userDataOffset )
+{
+	if ( count <= 0 )
+	{
+		return;
+	}
+	int start = buf->size;
+	b3RecBufAppend( buf, data, count * elemSize );
+	if ( buf->countOnly )
+	{
+		return;
+	}
+	uint8_t* p = buf->data + start + userDataOffset;
+	for ( int i = 0; i < count; ++i, p += elemSize )
+	{
+		memset( p, 0, sizeof( void* ) );
+	}
+}
 
 // Id pool: nextIndex + freeArray
 static void b3SerIdPool( b3RecBuffer* buf, const b3IdPool* pool )
@@ -971,12 +993,7 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	{
 		int bodyCount = world->bodies.count;
 		b3SnapW_I32( buf, bodyCount );
-		for ( int i = 0; i < bodyCount; ++i )
-		{
-			b3Body elem = world->bodies.data[i];
-			elem.userData = NULL;
-			b3SnapW_Bytes( buf, &elem, sizeof( b3Body ) );
-		}
+		b3SnapW_ArrayNoUserData( buf, world->bodies.data, bodyCount, (int)sizeof( b3Body ), (int)offsetof( b3Body, userData ) );
 	}
 
 	// Shape sparse array with geometry interning
@@ -989,12 +1006,7 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
 	{
 		int jointCount = world->joints.count;
 		b3SnapW_I32( buf, jointCount );
-		for ( int i = 0; i < jointCount; ++i )
-		{
-			b3Joint elem = world->joints.data[i];
-			elem.userData = NULL;
-			b3SnapW_Bytes( buf, &elem, sizeof( b3Joint ) );
-		}
+		b3SnapW_ArrayNoUserData( buf, world->joints.data, jointCount, (int)sizeof( b3Joint ), (int)offsetof( b3Joint, userData ) );
 	}
 
 	// Sensors: shapeId + 3 inner arrays each
