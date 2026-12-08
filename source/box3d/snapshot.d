@@ -35,6 +35,12 @@ extern (C) nothrow @nogc
     /// `b3FreeSnapshot`.
     int b3World_SaveSnapshot(b3WorldId worldId, b3SnapshotStore* store, ubyte** outData);
 
+    /// As `b3World_SaveSnapshot`, into the caller's buffer: writes the image to
+    /// `dst` when it holds `capacity` bytes or more and returns the image size
+    /// either way, so a caller whose buffer is too small grows it and saves
+    /// again. The bytes are those `b3World_SaveSnapshot` returns.
+    int b3World_SaveSnapshotInto(b3WorldId worldId, b3SnapshotStore* store, ubyte* dst, int capacity);
+
     /// Release an image returned by `b3World_SaveSnapshot`.
     void b3FreeSnapshot(ubyte* data, int size);
 
@@ -194,4 +200,94 @@ unittest
     img[0] ^= 0xFF;
     assert(!b3World_RestoreSnapshot(s.world, store, img, size));
     img[0] ^= 0xFF;
+}
+
+// The image `b3World_SaveSnapshot` makes of `world`, copied to the GC heap.
+version (unittest) private ubyte[] saved(b3WorldId world, b3SnapshotStore* store)
+{
+    ubyte* img;
+    const size = b3World_SaveSnapshot(world, store, &img);
+    scope (exit)
+        b3FreeSnapshot(img, size);
+    return img[0 .. size].dup;
+}
+
+/// Saving into a caller's buffer gives the same bytes, and a buffer too small
+/// is left alone with the size it needs returned.
+unittest
+{
+    auto s = makeScene();
+    scope (exit)
+        destroyScene(s);
+    auto store = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(store);
+
+    trace(s.world, s.boxes, 45);
+    const expected = saved(s.world, store);
+    auto room = new ubyte[](expected.length - 1);
+    room[] = 0xAB;
+    assert(b3World_SaveSnapshotInto(s.world, store, room.ptr, cast(int) room.length) == expected.length);
+    foreach (b; room)
+        assert(b == 0xAB);
+    assert(b3World_SaveSnapshotInto(s.world, store, null, 0) == expected.length);
+    room = new ubyte[](expected.length + 16);
+    assert(b3World_SaveSnapshotInto(s.world, store, room.ptr, cast(int) room.length) == expected.length);
+    assert(room[0 .. expected.length] == expected);
+}
+
+/// A store that has seen the world's geometry before saves the same bytes as
+/// a fresh one, and an image saved into a buffer restores like any other.
+unittest
+{
+    auto s = makeScene();
+    scope (exit)
+        destroyScene(s);
+    auto warm = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(warm);
+
+    saved(s.world, warm);
+    trace(s.world, s.boxes, 45);
+    auto room = new ubyte[](1 << 20);
+    const size = b3World_SaveSnapshotInto(s.world, warm, room.ptr, cast(int) room.length);
+    assert(size <= room.length);
+
+    auto cold = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(cold);
+    assert(room[0 .. size] == saved(s.world, cold));
+
+    const expected = trace(s.world, s.boxes, 120);
+    assert(b3World_RestoreSnapshot(s.world, warm, room.ptr, size));
+    assert(trace(s.world, s.boxes, 120) == expected);
+}
+
+/// Geometry added after the first save is interned on the next one, and the
+/// store keeps saving the same bytes as a fresh store.
+unittest
+{
+    auto s = makeScene();
+    scope (exit)
+        destroyScene(s);
+    auto warm = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(warm);
+    saved(s.world, warm);
+
+    b3BoxHull slab = b3MakeBoxHull(1.5f, 0.2f, 0.7f);
+    b3BodyDef bd = b3DefaultBodyDef();
+    bd.type = b3BodyType.b3_dynamicBody;
+    bd.position = b3Vec3(0, 8, 0);
+    const b = b3CreateBody(s.world, &bd);
+    b3ShapeDef sd = b3DefaultShapeDef();
+    sd.density = 1;
+    b3CreateHullShape(b, &sd, &slab.base);
+    trace(s.world, s.boxes, 20);
+
+    const again = saved(s.world, warm);
+    auto cold = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(cold);
+    assert(again == saved(s.world, cold));
 }

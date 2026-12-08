@@ -35,6 +35,11 @@ B3_API void b3DestroySnapshotStore( b3SnapshotStore* store );
 /// release it with b3FreeSnapshot.
 B3_API int b3World_SaveSnapshot( b3WorldId worldId, b3SnapshotStore* store, uint8_t** outData );
 
+/// As b3World_SaveSnapshot, into the caller's buffer: writes the image to `dst` when it holds
+/// `capacity` bytes or more, and returns the image size either way, so a caller whose buffer is
+/// too small grows it and saves again. The bytes are those b3World_SaveSnapshot returns.
+B3_API int b3World_SaveSnapshotInto( b3WorldId worldId, b3SnapshotStore* store, uint8_t* dst, int capacity );
+
 /// Release an image returned by b3World_SaveSnapshot.
 B3_API void b3FreeSnapshot( uint8_t* data, int size );
 

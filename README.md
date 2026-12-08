@@ -213,6 +213,17 @@ b3FreeSnapshot(image, size);
   destroy the store only after every world restored from it.
 - The world keeps its id across a restore. Ids from another world are valid
   once their `world0` names the restoring world (`worldId.index1 - 1`).
+- `b3World_SaveSnapshotInto(world, store, dst, capacity)` writes the same image
+  into a buffer the caller keeps between saves, returning its size; when the
+  buffer is too small it writes nothing, and the caller grows it and saves
+  again. The store keeps the serializer's buffer between saves too, so a
+  steady stream of keyframes allocates nothing.
+- Geometry the store has interned from the same address before (same size and
+  creation hash, and the same leading bytes) is not copied, hashed or compared
+  again, so a save costs about what its image does, however large the height
+  field. This lives in the vendored source, as
+  `native/patches/0002-snapshot-save-fast-path.patch`, with the bodies and
+  joints written as whole arrays rather than a struct at a time.
 
 Box3D keeps its serializer internal — its recording player uses it for seek
 keyframes — so these functions are this package's own thin wrapper over it,

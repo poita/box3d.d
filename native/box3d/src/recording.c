@@ -869,8 +869,119 @@ uint32_t b3AppendGeometry( b3GeometryRegistry* reg, b3GeometryKind kind, uint64_
 	return b3RegistryPush( reg, map, itr, hashPresent, kind, contentHash, bytes, byteCount );
 }
 
+typedef struct b3GeometryPtrSlot
+{
+	const void* ptr;
+	int byteCount;
+	uint32_t createHash;
+	uint32_t id;
+	b3GeometryKind kind;
+} b3GeometryPtrSlot;
+
+// Bytes of a cached blob compared against its interned copy on every hit: guards an address
+// reused by different geometry of the same size and creation hash.
+#define B3_GEOMETRY_PTR_CHECK_BYTES 256
+
+static uint64_t b3PtrMix( const void* ptr )
+{
+	uint64_t x = (uint64_t)(uintptr_t)ptr;
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdull;
+	x ^= x >> 33;
+	return x;
+}
+
+// The id of the blob interned from `ptr`, or B3_NULL_INDEX.
+static int b3FindGeometryPtr( const b3GeometryRegistry* reg, const void* ptr, b3GeometryKind kind, int byteCount,
+							  uint32_t createHash )
+{
+	if ( reg->ptrCapacity == 0 || createHash == 0 )
+	{
+		return B3_NULL_INDEX;
+	}
+	const b3GeometryPtrSlot* slots = (const b3GeometryPtrSlot*)reg->ptrSlots;
+	uint32_t mask = (uint32_t)reg->ptrCapacity - 1;
+	for ( uint32_t i = (uint32_t)b3PtrMix( ptr ) & mask;; i = ( i + 1 ) & mask )
+	{
+		const b3GeometryPtrSlot* slot = slots + i;
+		if ( slot->ptr == NULL )
+		{
+			return B3_NULL_INDEX;
+		}
+		if ( slot->ptr != ptr )
+		{
+			continue;
+		}
+		if ( slot->kind != kind || slot->byteCount != byteCount || slot->createHash != createHash )
+		{
+			return B3_NULL_INDEX;
+		}
+		const b3GeometryEntry* e = reg->entries + slot->id;
+		int check = byteCount < B3_GEOMETRY_PTR_CHECK_BYTES ? byteCount : B3_GEOMETRY_PTR_CHECK_BYTES;
+		if ( e->byteCount != byteCount || memcmp( e->bytes, ptr, (size_t)check ) != 0 )
+		{
+			return B3_NULL_INDEX;
+		}
+		return (int)slot->id;
+	}
+}
+
+static void b3PutGeometryPtr( b3GeometryPtrSlot* slots, int capacity, const b3GeometryPtrSlot* item, int* count )
+{
+	uint32_t mask = (uint32_t)capacity - 1;
+	for ( uint32_t i = (uint32_t)b3PtrMix( item->ptr ) & mask;; i = ( i + 1 ) & mask )
+	{
+		if ( slots[i].ptr == NULL || slots[i].ptr == item->ptr )
+		{
+			*count += slots[i].ptr == NULL ? 1 : 0;
+			slots[i] = *item;
+			return;
+		}
+	}
+}
+
+// Remember that the blob at `ptr` was interned as `id`.
+static void b3AddGeometryPtr( b3GeometryRegistry* reg, const void* ptr, b3GeometryKind kind, int byteCount,
+							  uint32_t createHash, uint32_t id )
+{
+	if ( createHash == 0 )
+	{
+		return;
+	}
+	if ( ( reg->ptrCount + 1 ) * 2 > reg->ptrCapacity )
+	{
+		int newCap = reg->ptrCapacity == 0 ? 64 : reg->ptrCapacity * 2;
+		b3GeometryPtrSlot* fresh = (b3GeometryPtrSlot*)b3AllocZeroed( (size_t)newCap * sizeof( b3GeometryPtrSlot ) );
+		b3GeometryPtrSlot* old = (b3GeometryPtrSlot*)reg->ptrSlots;
+		int count = 0;
+		for ( int i = 0; i < reg->ptrCapacity; ++i )
+		{
+			if ( old[i].ptr != NULL )
+			{
+				b3PutGeometryPtr( fresh, newCap, old + i, &count );
+			}
+		}
+		if ( old != NULL )
+		{
+			b3Free( old, (size_t)reg->ptrCapacity * sizeof( b3GeometryPtrSlot ) );
+		}
+		reg->ptrSlots = fresh;
+		reg->ptrCapacity = newCap;
+		reg->ptrCount = count;
+	}
+	b3GeometryPtrSlot item = { ptr, byteCount, createHash, id, kind };
+	b3PutGeometryPtr( (b3GeometryPtrSlot*)reg->ptrSlots, reg->ptrCapacity, &item, &reg->ptrCount );
+}
+
 void b3FreeRegistry( b3GeometryRegistry* reg )
 {
+	if ( reg->ptrSlots != NULL )
+	{
+		b3Free( reg->ptrSlots, (size_t)reg->ptrCapacity * sizeof( b3GeometryPtrSlot ) );
+	}
+	reg->ptrSlots = NULL;
+	reg->ptrCapacity = 0;
+	reg->ptrCount = 0;
 	for ( int i = 0; i < reg->count; ++i )
 	{
 		b3Free( reg->entries[i].bytes, (size_t)reg->entries[i].byteCount );
@@ -1285,28 +1396,49 @@ b3Recording* b3LoadRecordingFromFile( const char* path )
 uint32_t b3RecInternHull( b3Recording* rec, const b3HullData* hull )
 {
 	int byteCount = hull->byteCount;
+	int known = b3FindGeometryPtr( &rec->registry, hull, b3_geometryHull, byteCount, hull->hash );
+	if ( known != B3_NULL_INDEX )
+	{
+		return (uint32_t)known;
+	}
 	uint8_t* bytes = (uint8_t*)b3Alloc( (size_t)byteCount );
 	memcpy( bytes, hull, (size_t)byteCount );
 	uint64_t h = b3Hash64Blob( bytes, byteCount );
-	return b3InternGeometry( &rec->registry, b3_geometryHull, h, bytes, byteCount );
+	uint32_t id = b3InternGeometry( &rec->registry, b3_geometryHull, h, bytes, byteCount );
+	b3AddGeometryPtr( &rec->registry, hull, b3_geometryHull, byteCount, hull->hash, id );
+	return id;
 }
 
 uint32_t b3RecInternMesh( b3Recording* rec, const b3MeshData* mesh )
 {
 	int byteCount = mesh->byteCount;
+	int known = b3FindGeometryPtr( &rec->registry, mesh, b3_geometryMesh, byteCount, mesh->hash );
+	if ( known != B3_NULL_INDEX )
+	{
+		return (uint32_t)known;
+	}
 	uint8_t* bytes = (uint8_t*)b3Alloc( (size_t)byteCount );
 	memcpy( bytes, mesh, (size_t)byteCount );
 	uint64_t h = b3Hash64Blob( bytes, byteCount );
-	return b3InternGeometry( &rec->registry, b3_geometryMesh, h, bytes, byteCount );
+	uint32_t id = b3InternGeometry( &rec->registry, b3_geometryMesh, h, bytes, byteCount );
+	b3AddGeometryPtr( &rec->registry, mesh, b3_geometryMesh, byteCount, mesh->hash, id );
+	return id;
 }
 
 uint32_t b3RecInternHeightField( b3Recording* rec, const b3HeightFieldData* hf )
 {
 	int byteCount = hf->byteCount;
+	int known = b3FindGeometryPtr( &rec->registry, hf, b3_geometryHeightField, byteCount, hf->hash );
+	if ( known != B3_NULL_INDEX )
+	{
+		return (uint32_t)known;
+	}
 	uint8_t* bytes = (uint8_t*)b3Alloc( (size_t)byteCount );
 	memcpy( bytes, hf, (size_t)byteCount );
 	uint64_t h = b3Hash64Blob( bytes, byteCount );
-	return b3InternGeometry( &rec->registry, b3_geometryHeightField, h, bytes, byteCount );
+	uint32_t id = b3InternGeometry( &rec->registry, b3_geometryHeightField, h, bytes, byteCount );
+	b3AddGeometryPtr( &rec->registry, hf, b3_geometryHeightField, byteCount, hf->hash, id );
+	return id;
 }
 
 uint32_t b3RecInternCompound( b3Recording* rec, const b3CompoundData* compound )

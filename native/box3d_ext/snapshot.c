@@ -27,6 +27,9 @@ struct b3SnapshotStore
 	int slotCount;
 	int slotCapacity;
 
+	// Serializer output, reused by every save so it grows only past the largest image saved.
+	b3RecBuffer scratch;
+
 	b3Mutex* lock;
 };
 
@@ -70,6 +73,7 @@ void b3DestroySnapshotStore( b3SnapshotStore* store )
 	{
 		b3Free( store->slots, (size_t)store->slotCapacity * sizeof( b3RegistrySlot ) );
 	}
+	b3RecBufFree( &store->scratch );
 	b3DestroyRecording( store->rec );
 	b3DestroyMutex( store->lock );
 	b3Free( store, sizeof( b3SnapshotStore ) );
@@ -99,48 +103,78 @@ static void b3SyncSlots( b3SnapshotStore* store )
 	store->slotCount = reg->count;
 }
 
+// Serialize `world` into the store's scratch buffer and fill `hdr`; returns the full image size.
+// Caller holds the store lock.
+static size_t b3SerializeToScratch( b3World* world, b3SnapshotStore* store, b3SnapshotHeader* hdr )
+{
+	store->scratch.size = 0;
+	b3SerializeWorld( world, &store->scratch, store->rec );
+
+	memset( hdr, 0, sizeof( *hdr ) );
+	hdr->magic = B3_SNAPSHOT_MAGIC;
+	hdr->bodyCount = world->bodies.count;
+	hdr->shapeCount = world->shapes.count;
+	hdr->jointCount = world->joints.count;
+	hdr->imageSize = store->scratch.size;
+
+	size_t tables = ( (size_t)hdr->bodyCount + (size_t)hdr->shapeCount + (size_t)hdr->jointCount ) * sizeof( void* );
+	return sizeof( *hdr ) + tables + (size_t)hdr->imageSize;
+}
+
+// Write the image: header, the three user-data tables, then the scratch buffer.
+// Caller holds the store lock.
+static void b3WriteImage( const b3World* world, const b3SnapshotStore* store, const b3SnapshotHeader* hdr, uint8_t* out )
+{
+	uint8_t* p = out;
+	memcpy( p, hdr, sizeof( *hdr ) );
+	p += sizeof( *hdr );
+	for ( int i = 0; i < hdr->bodyCount; ++i, p += sizeof( void* ) )
+	{
+		memcpy( p, &world->bodies.data[i].userData, sizeof( void* ) );
+	}
+	for ( int i = 0; i < hdr->shapeCount; ++i, p += sizeof( void* ) )
+	{
+		memcpy( p, &world->shapes.data[i].userData, sizeof( void* ) );
+	}
+	for ( int i = 0; i < hdr->jointCount; ++i, p += sizeof( void* ) )
+	{
+		memcpy( p, &world->joints.data[i].userData, sizeof( void* ) );
+	}
+	if ( hdr->imageSize > 0 )
+	{
+		memcpy( p, store->scratch.data, (size_t)hdr->imageSize );
+	}
+}
+
 int b3World_SaveSnapshot( b3WorldId worldId, b3SnapshotStore* store, uint8_t** outData )
 {
 	b3World* world = b3GetWorldFromId( worldId );
 	B3_ASSERT( world != NULL && world->locked == false );
 
-	b3RecBuffer image = { 0 };
+	b3SnapshotHeader hdr;
 	b3LockMutex( store->lock );
-	b3SerializeWorld( world, &image, store->rec );
+	size_t total = b3SerializeToScratch( world, store, &hdr );
+	uint8_t* out = (uint8_t*)b3Alloc( total );
+	b3WriteImage( world, store, &hdr, out );
 	b3UnlockMutex( store->lock );
 
-	b3SnapshotHeader hdr = { 0 };
-	hdr.magic = B3_SNAPSHOT_MAGIC;
-	hdr.bodyCount = world->bodies.count;
-	hdr.shapeCount = world->shapes.count;
-	hdr.jointCount = world->joints.count;
-	hdr.imageSize = image.size;
-
-	size_t tables = ( (size_t)hdr.bodyCount + (size_t)hdr.shapeCount + (size_t)hdr.jointCount ) * sizeof( void* );
-	size_t total = sizeof( hdr ) + tables + (size_t)image.size;
-	uint8_t* out = (uint8_t*)b3Alloc( total );
-	uint8_t* p = out;
-	memcpy( p, &hdr, sizeof( hdr ) );
-	p += sizeof( hdr );
-	for ( int i = 0; i < hdr.bodyCount; ++i, p += sizeof( void* ) )
-	{
-		memcpy( p, &world->bodies.data[i].userData, sizeof( void* ) );
-	}
-	for ( int i = 0; i < hdr.shapeCount; ++i, p += sizeof( void* ) )
-	{
-		memcpy( p, &world->shapes.data[i].userData, sizeof( void* ) );
-	}
-	for ( int i = 0; i < hdr.jointCount; ++i, p += sizeof( void* ) )
-	{
-		memcpy( p, &world->joints.data[i].userData, sizeof( void* ) );
-	}
-	memcpy( p, image.data, (size_t)image.size );
-
-	if ( image.data != NULL )
-	{
-		b3Free( image.data, (size_t)image.capacity );
-	}
 	*outData = out;
+	return (int)total;
+}
+
+int b3World_SaveSnapshotInto( b3WorldId worldId, b3SnapshotStore* store, uint8_t* dst, int capacity )
+{
+	b3World* world = b3GetWorldFromId( worldId );
+	B3_ASSERT( world != NULL && world->locked == false );
+
+	b3SnapshotHeader hdr;
+	b3LockMutex( store->lock );
+	size_t total = b3SerializeToScratch( world, store, &hdr );
+	if ( dst != NULL && total <= (size_t)capacity )
+	{
+		b3WriteImage( world, store, &hdr, dst );
+	}
+	b3UnlockMutex( store->lock );
 	return (int)total;
 }
 
