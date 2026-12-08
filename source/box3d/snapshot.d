@@ -41,6 +41,21 @@ extern (C) nothrow @nogc
     /// again. The bytes are those `b3World_SaveSnapshot` returns.
     int b3World_SaveSnapshotInto(b3WorldId worldId, b3SnapshotStore* store, ubyte* dst, int capacity);
 
+    /// Geometry entries the store holds; an entry, once added, never changes.
+    int b3SnapshotStore_GeometryCount(b3SnapshotStore* store);
+
+    /// Write entries `first` up to `last` (exclusive) to `dst` when it holds
+    /// `capacity` bytes or more and return the blob size either way; -1 for a
+    /// bad range. Loaded into another store (`b3SnapshotStore_LoadGeometry`),
+    /// in this process or a later one, the blobs an image was saved through
+    /// let that store restore it.
+    int b3SnapshotStore_SaveGeometry(b3SnapshotStore* store, int first, int last, ubyte* dst, int capacity);
+
+    /// Add a blob's entries at the ids they had. Entries already held must
+    /// match byte for byte. False on a corrupt blob, a mismatch, or a blob
+    /// starting past the store's count; a corrupt blob adds nothing.
+    bool b3SnapshotStore_LoadGeometry(b3SnapshotStore* store, const(ubyte)* src, int size);
+
     /// Release an image returned by `b3World_SaveSnapshot`.
     void b3FreeSnapshot(ubyte* data, int size);
 
@@ -290,4 +305,101 @@ unittest
     scope (exit)
         b3DestroySnapshotStore(cold);
     assert(again == saved(s.world, cold));
+}
+
+version (unittest) private ubyte[] geometryBlob(b3SnapshotStore* store, int first, int last)
+{
+    const size = b3SnapshotStore_SaveGeometry(store, first, last, null, 0);
+    assert(size > 0);
+    auto blob = new ubyte[](size);
+    assert(b3SnapshotStore_SaveGeometry(store, first, last, blob.ptr, size) == size);
+    return blob;
+}
+
+/// A store loaded with another store's geometry restores that store's images,
+/// whether the geometry comes in one blob or in the pieces each save added.
+unittest
+{
+    auto s = makeScene();
+    scope (exit)
+        destroyScene(s);
+    auto src = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(src);
+
+    saved(s.world, src);
+    const firstCount = b3SnapshotStore_GeometryCount(src);
+    assert(firstCount >= 2); // The height field and the cube hull.
+    b3BoxHull slab = b3MakeBoxHull(1.5f, 0.2f, 0.7f);
+    b3BodyDef bd = b3DefaultBodyDef();
+    bd.type = b3BodyType.b3_dynamicBody;
+    bd.position = b3Vec3(0, 8, 0);
+    const b = b3CreateBody(s.world, &bd);
+    b3ShapeDef sd = b3DefaultShapeDef();
+    sd.density = 1;
+    b3CreateHullShape(b, &sd, &slab.base);
+    trace(s.world, s.boxes, 30);
+    const img = saved(s.world, src);
+    const count = b3SnapshotStore_GeometryCount(src);
+    assert(count > firstCount);
+    const expected = trace(s.world, s.boxes, 90);
+
+    foreach (pieces; [false, true])
+    {
+        auto dst = b3CreateSnapshotStore();
+        scope (exit)
+            b3DestroySnapshotStore(dst);
+        if (pieces)
+        {
+            auto a = geometryBlob(src, 0, firstCount);
+            auto c = geometryBlob(src, firstCount, count);
+            assert(b3SnapshotStore_LoadGeometry(dst, a.ptr, cast(int) a.length));
+            assert(b3SnapshotStore_LoadGeometry(dst, a.ptr, cast(int) a.length), "held entries match");
+            assert(b3SnapshotStore_LoadGeometry(dst, c.ptr, cast(int) c.length));
+        }
+        else
+        {
+            auto all = geometryBlob(src, 0, count);
+            assert(b3SnapshotStore_LoadGeometry(dst, all.ptr, cast(int) all.length));
+        }
+        assert(b3SnapshotStore_GeometryCount(dst) == count);
+
+        b3WorldDef wd = b3DefaultWorldDef();
+        const other = b3CreateWorld(&wd);
+        scope (exit)
+            b3DestroyWorld(other);
+        assert(b3World_RestoreSnapshot(other, dst, img.ptr, cast(int) img.length));
+        assert(trace(other, rebind(s.boxes, other), 90) == expected);
+        // Saving through the loaded store reuses the loaded ids.
+        assert(saved(other, dst) == saved(other, src));
+        assert(b3SnapshotStore_GeometryCount(dst) == count);
+    }
+}
+
+/// A geometry blob that is cut short, out of order or at odds with what the
+/// store holds is refused.
+unittest
+{
+    auto s = makeScene();
+    scope (exit)
+        destroyScene(s);
+    auto src = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(src);
+    saved(s.world, src);
+    const count = b3SnapshotStore_GeometryCount(src);
+    assert(b3SnapshotStore_SaveGeometry(src, 0, count + 1, null, 0) == -1);
+
+    auto all = geometryBlob(src, 0, count);
+    auto tail = geometryBlob(src, 1, count);
+    auto dst = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(dst);
+    assert(!b3SnapshotStore_LoadGeometry(dst, all.ptr, cast(int) all.length - 1));
+    assert(b3SnapshotStore_GeometryCount(dst) == 0, "a corrupt blob adds nothing");
+    assert(!b3SnapshotStore_LoadGeometry(dst, tail.ptr, cast(int) tail.length), "entry 0 missing");
+    assert(b3SnapshotStore_LoadGeometry(dst, all.ptr, cast(int) all.length));
+    auto bad = all.dup;
+    bad[$ - 1] ^= 0xFF;
+    assert(!b3SnapshotStore_LoadGeometry(dst, bad.ptr, cast(int) bad.length), "held entry differs");
 }

@@ -178,6 +178,128 @@ int b3World_SaveSnapshotInto( b3WorldId worldId, b3SnapshotStore* store, uint8_t
 	return (int)total;
 }
 
+int b3SnapshotStore_GeometryCount( b3SnapshotStore* store )
+{
+	b3LockMutex( store->lock );
+	int count = store->rec->registry.count;
+	b3UnlockMutex( store->lock );
+	return count;
+}
+
+// Geometry blob: { u32 magic, u32 first, u32 count }, then per entry
+// { u8 kind, u32 byteCount, u64 contentHash, bytes }, little-endian.
+#define B3_GEOMETRY_BLOB_MAGIC 0x4D4F4547u // "GEOM"
+#define B3_GEOMETRY_BLOB_HEADER 12
+#define B3_GEOMETRY_BLOB_ENTRY 13
+
+int b3SnapshotStore_SaveGeometry( b3SnapshotStore* store, int first, int last, uint8_t* dst, int capacity )
+{
+	b3LockMutex( store->lock );
+	const b3GeometryRegistry* reg = &store->rec->registry;
+	if ( first < 0 || last < first || last > reg->count )
+	{
+		b3UnlockMutex( store->lock );
+		return -1;
+	}
+	size_t total = B3_GEOMETRY_BLOB_HEADER;
+	for ( int i = first; i < last; ++i )
+	{
+		total += B3_GEOMETRY_BLOB_ENTRY + (size_t)reg->entries[i].byteCount;
+	}
+	if ( total > INT32_MAX )
+	{
+		b3UnlockMutex( store->lock );
+		return -1;
+	}
+	if ( dst != NULL && total <= (size_t)capacity )
+	{
+		uint8_t* p = dst;
+		uint32_t head[3] = { B3_GEOMETRY_BLOB_MAGIC, (uint32_t)first, (uint32_t)( last - first ) };
+		memcpy( p, head, sizeof( head ) );
+		p += sizeof( head );
+		for ( int i = first; i < last; ++i )
+		{
+			const b3GeometryEntry* e = reg->entries + i;
+			uint8_t kind = (uint8_t)e->kind;
+			uint32_t byteCount = (uint32_t)e->byteCount;
+			*p++ = kind;
+			memcpy( p, &byteCount, 4 );
+			memcpy( p + 4, &e->contentHash, 8 );
+			p += 12;
+			memcpy( p, e->bytes, (size_t)e->byteCount );
+			p += e->byteCount;
+		}
+	}
+	b3UnlockMutex( store->lock );
+	return (int)total;
+}
+
+bool b3SnapshotStore_LoadGeometry( b3SnapshotStore* store, const uint8_t* src, int size )
+{
+	if ( src == NULL || size < B3_GEOMETRY_BLOB_HEADER )
+	{
+		return false;
+	}
+	uint32_t head[3];
+	memcpy( head, src, sizeof( head ) );
+	if ( head[0] != B3_GEOMETRY_BLOB_MAGIC )
+	{
+		return false;
+	}
+
+	// Check the whole blob before touching the store, so a bad one adds nothing.
+	const uint8_t* end = src + size;
+	const uint8_t* p = src + B3_GEOMETRY_BLOB_HEADER;
+	for ( uint32_t i = 0; i < head[2]; ++i )
+	{
+		if ( end - p < B3_GEOMETRY_BLOB_ENTRY )
+		{
+			return false;
+		}
+		uint32_t byteCount;
+		memcpy( &byteCount, p + 1, 4 );
+		if ( p[0] > (uint8_t)b3_geometryCompound || byteCount > INT32_MAX ||
+			 (size_t)( end - p - B3_GEOMETRY_BLOB_ENTRY ) < byteCount )
+		{
+			return false;
+		}
+		p += B3_GEOMETRY_BLOB_ENTRY + byteCount;
+	}
+	if ( p != end )
+	{
+		return false;
+	}
+
+	b3LockMutex( store->lock );
+	b3GeometryRegistry* reg = &store->rec->registry;
+	bool ok = head[1] <= (uint32_t)reg->count;
+	p = src + B3_GEOMETRY_BLOB_HEADER;
+	for ( uint32_t i = 0; ok && i < head[2]; ++i )
+	{
+		uint32_t id = head[1] + i;
+		b3GeometryKind kind = (b3GeometryKind)p[0];
+		uint32_t byteCount;
+		uint64_t contentHash;
+		memcpy( &byteCount, p + 1, 4 );
+		memcpy( &contentHash, p + 5, 8 );
+		const uint8_t* bytes = p + B3_GEOMETRY_BLOB_ENTRY;
+		p += B3_GEOMETRY_BLOB_ENTRY + byteCount;
+		if ( id < (uint32_t)reg->count )
+		{
+			// Already held: it must be the same geometry, or the ids disagree.
+			const b3GeometryEntry* e = reg->entries + id;
+			ok = e->kind == kind && e->byteCount == (int)byteCount && e->contentHash == contentHash &&
+				 memcmp( e->bytes, bytes, byteCount ) == 0;
+			continue;
+		}
+		uint8_t* copy = (uint8_t*)b3Alloc( byteCount );
+		memcpy( copy, bytes, byteCount );
+		b3AppendGeometry( reg, kind, contentHash, copy, (int)byteCount );
+	}
+	b3UnlockMutex( store->lock );
+	return ok;
+}
+
 void b3FreeSnapshot( uint8_t* data, int size )
 {
 	if ( data != NULL )

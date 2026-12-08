@@ -224,6 +224,13 @@ b3FreeSnapshot(image, size);
   field. This lives in the vendored source, as
   `native/patches/0002-snapshot-save-fast-path.patch`, with the bodies and
   joints written as whole arrays rather than a struct at a time.
+- Images are only meaningful to a store holding the same geometry at the same
+  ids. `b3SnapshotStore_SaveGeometry(store, first, last, dst, capacity)` writes
+  entries `first` to `last` (from `b3SnapshotStore_GeometryCount`) as a blob,
+  and `b3SnapshotStore_LoadGeometry(store, blob, size)` adds them to another
+  store at the same ids, so images written to disk restore in a later process.
+  Write the entries each save added as it goes; a store given them in order
+  holds exactly the saving store's registry.
 
 Box3D keeps its serializer internal — its recording player uses it for seek
 keyframes — so these functions are this package's own thin wrapper over it,

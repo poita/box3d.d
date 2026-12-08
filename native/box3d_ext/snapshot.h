@@ -40,6 +40,22 @@ B3_API int b3World_SaveSnapshot( b3WorldId worldId, b3SnapshotStore* store, uint
 /// too small grows it and saves again. The bytes are those b3World_SaveSnapshot returns.
 B3_API int b3World_SaveSnapshotInto( b3WorldId worldId, b3SnapshotStore* store, uint8_t* dst, int capacity );
 
+/// Geometry entries the store holds. Images name geometry by id, 0 to this count
+/// less one; an entry, once added, never changes.
+B3_API int b3SnapshotStore_GeometryCount( b3SnapshotStore* store );
+
+/// Write store geometry entries `first` up to `last` (exclusive) to `dst` when it holds
+/// `capacity` bytes or more, and return the blob size either way; -1 for a bad range.
+/// With the blobs a store's images were saved through, b3SnapshotStore_LoadGeometry gives
+/// another store, in this process or a later one, the same ids, so it restores those images.
+B3_API int b3SnapshotStore_SaveGeometry( b3SnapshotStore* store, int first, int last, uint8_t* dst, int capacity );
+
+/// Add the entries of a blob from b3SnapshotStore_SaveGeometry at the ids they had. Entries
+/// the store already holds must match byte for byte. Returns false on a corrupt blob, a
+/// mismatch, or a blob starting past the store's count (an earlier blob is missing); a corrupt
+/// blob adds nothing.
+B3_API bool b3SnapshotStore_LoadGeometry( b3SnapshotStore* store, const uint8_t* src, int size );
+
 /// Release an image returned by b3World_SaveSnapshot.
 B3_API void b3FreeSnapshot( uint8_t* data, int size );
 
