@@ -224,6 +224,11 @@ b3FreeSnapshot(image, size);
   field. This lives in the vendored source, as
   `native/patches/0002-snapshot-save-fast-path.patch`, with the bodies and
   joints written as whole arrays rather than a struct at a time.
+- `b3SnapshotStore_SetExternalGeometry(store, set)` lends the store geometry
+  the application keeps anyway (a level's height field): a world using it is
+  saved with no copy of it, to the same bytes. The geometry must then outlive
+  the store and every world restored from it. This and the same saving for
+  recordings are `native/patches/0003-borrow-external-geometry.patch`.
 - Images are only meaningful to a store holding the same geometry at the same
   ids. `b3SnapshotStore_SaveGeometry(store, first, last, dst, capacity)` writes
   entries `first` to `last` (from `b3SnapshotStore_GeometryCount`) as a blob,

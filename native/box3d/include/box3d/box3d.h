@@ -317,7 +317,8 @@ B3_API void b3GeometrySet_AddHeightField( b3GeometrySet* set, const b3HeightFiel
 /// Leave the geometry in `set` out of this recording: when the recording stops, each registry
 /// entry whose bytes match geometry in the set is written as a reference (its kind, size and
 /// content hash) instead. Such a recording loads only through b3RecPlayer_CreateWithGeometry
-/// with the same geometry. The set is read when the recording stops and must be alive then.
+/// with the same geometry. A world shape using geometry in the set itself (the same address) is recorded
+/// without copying it, so the set and its geometry must outlive the recording.
 /// @param recording the recording handle
 /// @param set the geometry to leave out, or NULL to carry everything (the default)
 B3_API void b3Recording_SetExternalGeometry( b3Recording* recording, const b3GeometrySet* set );

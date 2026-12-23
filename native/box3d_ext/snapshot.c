@@ -178,6 +178,13 @@ int b3World_SaveSnapshotInto( b3WorldId worldId, b3SnapshotStore* store, uint8_t
 	return (int)total;
 }
 
+void b3SnapshotStore_SetExternalGeometry( b3SnapshotStore* store, const b3GeometrySet* set )
+{
+	b3LockMutex( store->lock );
+	b3Recording_SetExternalGeometry( store->rec, set );
+	b3UnlockMutex( store->lock );
+}
+
 int b3SnapshotStore_GeometryCount( b3SnapshotStore* store )
 {
 	b3LockMutex( store->lock );

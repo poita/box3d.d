@@ -127,6 +127,7 @@ typedef struct b3GeometryEntry
 	int byteCount;
 	uint8_t* bytes;
 	int hashNext;
+	bool borrowed; // bytes belong to the recording's external geometry, not the registry
 } b3GeometryEntry;
 
 // Growable array of geometry entries. Ids are array indices, so the array is serialized in order.

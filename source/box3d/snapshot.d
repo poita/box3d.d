@@ -11,6 +11,7 @@
 +/
 module box3d.snapshot;
 
+import box3d.functions : b3GeometrySet;
 import box3d.id : b3WorldId;
 
 /// Shared geometry registry for a family of snapshots. Images reference hull,
@@ -40,6 +41,14 @@ extern (C) nothrow @nogc
     /// either way, so a caller whose buffer is too small grows it and saves
     /// again. The bytes are those `b3World_SaveSnapshot` returns.
     int b3World_SaveSnapshotInto(b3WorldId worldId, b3SnapshotStore* store, ubyte* dst, int capacity);
+
+    /// Lend the store the geometry in `set`: a saved world's shape that uses
+    /// it (the same address) is interned by reference, neither copied nor
+    /// hashed. Ids, images and geometry blobs are what they would be without
+    /// it. The set must stay until the store is destroyed or given another
+    /// (or null), and its geometry until the store and every world restored
+    /// from it are destroyed.
+    void b3SnapshotStore_SetExternalGeometry(b3SnapshotStore* store, const(b3GeometrySet)* set);
 
     /// Geometry entries the store holds; an entry, once added, never changes.
     int b3SnapshotStore_GeometryCount(b3SnapshotStore* store);
@@ -402,4 +411,53 @@ unittest
     auto bad = all.dup;
     bad[$ - 1] ^= 0xFF;
     assert(!b3SnapshotStore_LoadGeometry(dst, bad.ptr, cast(int) bad.length), "held entry differs");
+}
+
+/// Lent geometry is interned by reference: the store never holds a copy of
+/// the height field, and its image, geometry blob and restores are those of
+/// a store that copied it.
+unittest
+{
+    auto s = makeScene();
+    scope (exit)
+        destroyScene(s);
+    trace(s.world, s.boxes, 45);
+
+    auto copying = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(copying);
+    const before = b3GetByteCount();
+    const image = saved(s.world, copying);
+    const copied = b3GetByteCount() - before;
+
+    auto set = b3CreateGeometrySet();
+    scope (exit)
+        b3DestroyGeometrySet(set);
+    b3GeometrySet_AddHeightField(set, s.field);
+    auto lent = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(lent);
+    b3SnapshotStore_SetExternalGeometry(lent, set);
+    const start = b3GetByteCount();
+    assert(saved(s.world, lent) == image);
+    assert(copied - (b3GetByteCount() - start) == s.field.byteCount);
+    assert(saved(s.world, lent) == image); // From the address seen before.
+
+    static ubyte[] blob(b3SnapshotStore* store)
+    {
+        const n = b3SnapshotStore_GeometryCount(store);
+        auto b = new ubyte[](b3SnapshotStore_SaveGeometry(store, 0, n, null, 0));
+        b3SnapshotStore_SaveGeometry(store, 0, n, b.ptr, cast(int) b.length);
+        return b;
+    }
+
+    assert(blob(lent) == blob(copying));
+
+    const expected = trace(s.world, s.boxes, 120);
+    b3WorldDef wd = b3DefaultWorldDef();
+    const other = b3CreateWorld(&wd);
+    scope (exit)
+        b3DestroyWorld(other);
+    assert(b3World_RestoreSnapshot(other, lent, image.ptr, cast(int) image.length));
+    assert(trace(other, rebind(s.boxes, other), 120) == expected);
 }

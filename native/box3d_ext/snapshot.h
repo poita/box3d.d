@@ -21,6 +21,7 @@
 /// A restored world's mesh and height field shapes point into the store, so it
 /// must outlive every world restored from it.
 typedef struct b3SnapshotStore b3SnapshotStore;
+typedef struct b3GeometrySet b3GeometrySet;
 
 /// Create an empty snapshot store.
 B3_API b3SnapshotStore* b3CreateSnapshotStore( void );
@@ -39,6 +40,12 @@ B3_API int b3World_SaveSnapshot( b3WorldId worldId, b3SnapshotStore* store, uint
 /// `capacity` bytes or more, and returns the image size either way, so a caller whose buffer is
 /// too small grows it and saves again. The bytes are those b3World_SaveSnapshot returns.
 B3_API int b3World_SaveSnapshotInto( b3WorldId worldId, b3SnapshotStore* store, uint8_t* dst, int capacity );
+
+/// Lend the store the geometry in `set`: a saved world's shape that uses it (the same address) is
+/// interned by reference, neither copied nor hashed. Ids, images and geometry blobs are what they would
+/// be without it. The set must stay until the store is destroyed or given another (or NULL), and its
+/// geometry until the store and every world restored from it are destroyed.
+B3_API void b3SnapshotStore_SetExternalGeometry( b3SnapshotStore* store, const b3GeometrySet* set );
 
 /// Geometry entries the store holds. Images name geometry by id, 0 to this count
 /// less one; an entry, once added, never changes.
