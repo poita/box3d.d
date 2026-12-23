@@ -795,7 +795,8 @@ uint64_t b3Hash64Blob( const uint8_t* bytes, int n )
 
 // Append a fresh entry and splice it onto the front of its hash chain. The map value is the chain head.
 static uint32_t b3RegistryPush( b3GeometryRegistry* reg, b3GeometryHashMap* map, b3GeometryHashMap_itr itr, bool hashPresent,
-								b3GeometryKind kind, uint64_t contentHash, uint8_t* bytes, int byteCount )
+								b3GeometryKind kind, uint64_t contentHash, uint8_t* bytes, int byteCount,
+								bool borrowed )
 {
 	if ( reg->count >= reg->capacity )
 	{
@@ -811,7 +812,8 @@ static uint32_t b3RegistryPush( b3GeometryRegistry* reg, b3GeometryHashMap* map,
 	entry->id = id;
 	entry->kind = kind;
 	entry->byteCount = byteCount;
-	entry->bytes = bytes; // take ownership
+	entry->bytes = bytes; // take ownership, unless borrowed
+	entry->borrowed = borrowed;
 	entry->hashNext = hashPresent ? (int)itr.data->val : B3_NULL_INDEX;
 	reg->count++;
 
@@ -858,7 +860,7 @@ uint32_t b3InternGeometry( b3GeometryRegistry* reg, b3GeometryKind kind, uint64_
 		}
 	}
 
-	return b3RegistryPush( reg, map, itr, hashPresent, kind, contentHash, bytes, byteCount );
+	return b3RegistryPush( reg, map, itr, hashPresent, kind, contentHash, bytes, byteCount, false );
 }
 
 uint32_t b3AppendGeometry( b3GeometryRegistry* reg, b3GeometryKind kind, uint64_t contentHash, uint8_t* bytes, int byteCount )
@@ -866,7 +868,7 @@ uint32_t b3AppendGeometry( b3GeometryRegistry* reg, b3GeometryKind kind, uint64_
 	b3GeometryHashMap* map = b3RegistryMap( reg );
 	b3GeometryHashMap_itr itr = b3GeometryHashMap_get( map, contentHash );
 	bool hashPresent = b3GeometryHashMap_is_end( itr ) == false;
-	return b3RegistryPush( reg, map, itr, hashPresent, kind, contentHash, bytes, byteCount );
+	return b3RegistryPush( reg, map, itr, hashPresent, kind, contentHash, bytes, byteCount, false );
 }
 
 typedef struct b3GeometryPtrSlot
@@ -984,7 +986,10 @@ void b3FreeRegistry( b3GeometryRegistry* reg )
 	reg->ptrCount = 0;
 	for ( int i = 0; i < reg->count; ++i )
 	{
-		b3Free( reg->entries[i].bytes, (size_t)reg->entries[i].byteCount );
+		if ( reg->entries[i].borrowed == false )
+		{
+			b3Free( reg->entries[i].bytes, (size_t)reg->entries[i].byteCount );
+		}
 	}
 	if ( reg->entries != NULL )
 	{
@@ -1152,7 +1157,7 @@ void b3RecWriteRegistry( b3Recording* rec )
 	{
 		b3GeometryEntry* e = rec->registry.entries + i;
 		const b3GeometrySetEntry* ext = b3GeometrySet_Find( rec->externalGeometry, e->kind, e->contentHash, e->byteCount );
-		if ( ext != NULL && memcmp( ext->bytes, e->bytes, (size_t)e->byteCount ) == 0 )
+		if ( ext != NULL && ( ext->bytes == e->bytes || memcmp( ext->bytes, e->bytes, (size_t)e->byteCount ) == 0 ) )
 		{
 			b3RecW_U8( &rec->buffer, (uint8_t)( e->kind | B3_GEOMETRY_EXTERNAL ) );
 			b3RecW_U32( &rec->buffer, (uint32_t)e->byteCount );
@@ -1393,6 +1398,37 @@ b3Recording* b3LoadRecordingFromFile( const char* path )
 
 // Geometry interning helpers
 
+// Intern a blob that is itself in the recording's external geometry (the same address, not just the
+// same content) without copying or hashing it: the entry borrows the application's bytes, which must
+// outlive the registry. Returns B3_NULL_INDEX when the blob is not external.
+static int b3RecInternExternal( b3Recording* rec, b3GeometryKind kind, const void* data, int byteCount )
+{
+	const b3GeometrySet* set = rec->externalGeometry;
+	for ( int i = 0; set != NULL && i < set->count; ++i )
+	{
+		const b3GeometrySetEntry* ext = set->entries + i;
+		if ( ext->bytes != (const uint8_t*)data || ext->kind != kind || ext->byteCount != byteCount )
+		{
+			continue;
+		}
+
+		b3GeometryRegistry* reg = &rec->registry;
+		b3GeometryHashMap* map = b3RegistryMap( reg );
+		b3GeometryHashMap_itr itr = b3GeometryHashMap_get( map, ext->contentHash );
+		bool hashPresent = b3GeometryHashMap_is_end( itr ) == false;
+		for ( int idx = hashPresent ? (int)itr.data->val : B3_NULL_INDEX; idx != B3_NULL_INDEX; idx = reg->entries[idx].hashNext )
+		{
+			const b3GeometryEntry* e = reg->entries + idx;
+			if ( e->byteCount == byteCount && ( e->bytes == ext->bytes || memcmp( e->bytes, data, (size_t)byteCount ) == 0 ) )
+			{
+				return (int)e->id;
+			}
+		}
+		return (int)b3RegistryPush( reg, map, itr, hashPresent, kind, ext->contentHash, (uint8_t*)ext->bytes, byteCount, true );
+	}
+	return B3_NULL_INDEX;
+}
+
 uint32_t b3RecInternHull( b3Recording* rec, const b3HullData* hull )
 {
 	int byteCount = hull->byteCount;
@@ -1400,6 +1436,12 @@ uint32_t b3RecInternHull( b3Recording* rec, const b3HullData* hull )
 	if ( known != B3_NULL_INDEX )
 	{
 		return (uint32_t)known;
+	}
+	int external = b3RecInternExternal( rec, b3_geometryHull, hull, byteCount );
+	if ( external != B3_NULL_INDEX )
+	{
+		b3AddGeometryPtr( &rec->registry, hull, b3_geometryHull, byteCount, hull->hash, (uint32_t)external );
+		return (uint32_t)external;
 	}
 	uint8_t* bytes = (uint8_t*)b3Alloc( (size_t)byteCount );
 	memcpy( bytes, hull, (size_t)byteCount );
@@ -1417,6 +1459,12 @@ uint32_t b3RecInternMesh( b3Recording* rec, const b3MeshData* mesh )
 	{
 		return (uint32_t)known;
 	}
+	int external = b3RecInternExternal( rec, b3_geometryMesh, mesh, byteCount );
+	if ( external != B3_NULL_INDEX )
+	{
+		b3AddGeometryPtr( &rec->registry, mesh, b3_geometryMesh, byteCount, mesh->hash, (uint32_t)external );
+		return (uint32_t)external;
+	}
 	uint8_t* bytes = (uint8_t*)b3Alloc( (size_t)byteCount );
 	memcpy( bytes, mesh, (size_t)byteCount );
 	uint64_t h = b3Hash64Blob( bytes, byteCount );
@@ -1432,6 +1480,12 @@ uint32_t b3RecInternHeightField( b3Recording* rec, const b3HeightFieldData* hf )
 	if ( known != B3_NULL_INDEX )
 	{
 		return (uint32_t)known;
+	}
+	int external = b3RecInternExternal( rec, b3_geometryHeightField, hf, byteCount );
+	if ( external != B3_NULL_INDEX )
+	{
+		b3AddGeometryPtr( &rec->registry, hf, b3_geometryHeightField, byteCount, hf->hash, (uint32_t)external );
+		return (uint32_t)external;
 	}
 	uint8_t* bytes = (uint8_t*)b3Alloc( (size_t)byteCount );
 	memcpy( bytes, hf, (size_t)byteCount );

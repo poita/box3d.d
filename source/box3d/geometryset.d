@@ -169,3 +169,24 @@ unittest
     b3GeometrySet_AddHeightField(set, unused);
     assert(seedRecording(s.world, set) == seedRecording(s.world, null));
 }
+
+/// Geometry in the set that a world shape uses itself is recorded without a
+/// copy of it.
+unittest
+{
+    auto s = makeScene();
+    scope (exit)
+        destroyScene(s);
+    auto set = b3CreateGeometrySet();
+    scope (exit)
+        b3DestroyGeometrySet(set);
+    b3GeometrySet_AddHeightField(set, s.field);
+    auto rec = b3CreateRecording(1 << 20);
+    scope (exit)
+        b3DestroyRecording(rec);
+    b3Recording_SetExternalGeometry(rec, set);
+    const before = b3GetByteCount();
+    b3World_StartRecording(s.world, rec);
+    b3World_StopRecording(s.world);
+    assert(b3GetByteCount() - before < s.field.byteCount);
+}
