@@ -1,5 +1,6 @@
 # Compares every declaration in the vendored Box3D headers with the D bindings
 # (via ImportC) and links every extern(C) declaration. See tests/abi.
+# Also runs the unit tests, on the same platforms.
 name: abi
 
 on:
@@ -28,6 +29,9 @@ jobs:
       - uses: dlang-community/setup-dlang@v2
         with:
           compiler: ${{ matrix.dc }}
+
+      - name: Unit tests
+        run: dub test
 
       - name: ABI check
         run: dub run :abi
