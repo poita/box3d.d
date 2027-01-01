@@ -28,6 +28,11 @@ void b3RecBufAppend( b3RecBuffer* buf, const void* data, int size )
 		return;
 	}
 
+	if ( buf->fixed && size > buf->capacity - buf->size )
+	{
+		buf->countOnly = true;
+	}
+
 	if ( buf->countOnly )
 	{
 		buf->size += size;

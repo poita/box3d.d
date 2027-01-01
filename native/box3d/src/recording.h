@@ -74,13 +74,15 @@ typedef struct b3RecHeader
 _Static_assert( sizeof( b3RecHeader ) == 48, "recording header must be 48 bytes" );
 
 // Growable append-only byte buffer. Doubles on demand. countOnly mode tallies size without
-// allocating, used to size a buffer cheaply before a second filling pass.
+// allocating, used to size a buffer cheaply before a second filling pass. A fixed buffer is the
+// caller's memory: it never grows, and turns to counting at the first append it has no room for.
 typedef struct b3RecBuffer
 {
 	uint8_t* data;
 	int capacity;
 	int size;
 	bool countOnly;
+	bool fixed;
 } b3RecBuffer;
 
 // Geometry kinds for the trailing registry section

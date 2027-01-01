@@ -1,0 +1,632 @@
+diff --git a/native/box3d/src/recording.c b/native/box3d/src/recording.c
+index 1ba127c..e903c38 100644
+--- a/native/box3d/src/recording.c
++++ b/native/box3d/src/recording.c
+@@ -28,6 +28,11 @@ void b3RecBufAppend( b3RecBuffer* buf, const void* data, int size )
+ 		return;
+ 	}
+ 
++	if ( buf->fixed && size > buf->capacity - buf->size )
++	{
++		buf->countOnly = true;
++	}
++
+ 	if ( buf->countOnly )
+ 	{
+ 		buf->size += size;
+diff --git a/native/box3d/src/recording.h b/native/box3d/src/recording.h
+index 62d8513..3ccb7e7 100644
+--- a/native/box3d/src/recording.h
++++ b/native/box3d/src/recording.h
+@@ -74,13 +74,15 @@ typedef struct b3RecHeader
+ _Static_assert( sizeof( b3RecHeader ) == 48, "recording header must be 48 bytes" );
+ 
+ // Growable append-only byte buffer. Doubles on demand. countOnly mode tallies size without
+-// allocating, used to size a buffer cheaply before a second filling pass.
++// allocating, used to size a buffer cheaply before a second filling pass. A fixed buffer is the
++// caller's memory: it never grows, and turns to counting at the first append it has no room for.
+ typedef struct b3RecBuffer
+ {
+ 	uint8_t* data;
+ 	int capacity;
+ 	int size;
+ 	bool countOnly;
++	bool fixed;
+ } b3RecBuffer;
+ 
+ // Geometry kinds for the trailing registry section
+diff --git a/native/box3d/src/world_snapshot.c b/native/box3d/src/world_snapshot.c
+index 6e6d3c1..894952a 100644
+--- a/native/box3d/src/world_snapshot.c
++++ b/native/box3d/src/world_snapshot.c
+@@ -34,7 +34,7 @@
+ 
+ // Snapshot image magic 'BNS3' and version
+ #define B3_SNAP_MAGIC 0x33534E42u
+-#define B3_SNAP_VERSION 1u
++#define B3_SNAP_VERSION 2u
+ 
+ #define B3_SNAP_FLAG_VALIDATION 0x1u
+ #define B3_SNAP_FLAG_DOUBLE_PRECISION 0x2u
+@@ -299,8 +299,62 @@ static void b3DesHashSet( b3SnapReader* r, b3HashSet* hs )
+ 	}
+ }
+ 
+-// DynamicTree: version, scalars, full nodeCapacity nodes (rebuild scratch excluded)
+-static void b3SerTree( b3RecBuffer* buf, const b3DynamicTree* tree )
++// What follows from the rest of the image is left out of it: a tree leaf's box and category are its
++// shape's, an inner node's are its children's together, and a shape's boxes come from its body's
++// transform. Each is worked out on save too, and one that differs (a box a move has outgrown) is
++// written whole, so the restored world is the same bit for bit.
++
++// What an allocated node holds if it follows from its children, or from its shape for a leaf. The
++// node's own links are taken as they are. False if they lead nowhere.
++static bool b3DeriveNode( const b3World* world, const b3DynamicTree* tree, int index, b3TreeNode* out )
++{
++	const b3TreeNode* node = tree->nodes + index;
++	*out = *node;
++
++	if ( node->flags & b3_leafNode )
++	{
++		if ( node->userData >= (uint64_t)world->shapes.count )
++		{
++			return false;
++		}
++		const b3Shape* shape = world->shapes.data + node->userData;
++		out->aabb = shape->fatAABB;
++		out->categoryBits = shape->filter.categoryBits;
++		out->height = 0;
++		return true;
++	}
++
++	int child1 = node->children.child1;
++	int child2 = node->children.child2;
++	if ( child1 < 0 || tree->nodeCapacity <= child1 || child2 < 0 || tree->nodeCapacity <= child2 )
++	{
++		return false;
++	}
++	const b3TreeNode* node1 = tree->nodes + child1;
++	const b3TreeNode* node2 = tree->nodes + child2;
++	out->aabb = b3AABB_Union( node1->aabb, node2->aabb );
++	out->categoryBits = node1->categoryBits | node2->categoryBits;
++	out->height = (uint16_t)( 1 + ( node1->height > node2->height ? node1->height : node2->height ) );
++	return true;
++}
++
++// Whether the node's parent link is the one its parent's child links give.
++static bool b3IsParentDerived( const b3DynamicTree* tree, int index )
++{
++	int parent = tree->nodes[index].parent;
++	if ( parent == B3_NULL_INDEX )
++	{
++		return index == tree->root;
++	}
++	const b3TreeNode* node = tree->nodes + parent;
++	return ( node->flags & b3_allocatedNode ) != 0 && ( node->flags & b3_leafNode ) == 0 &&
++		   ( node->children.child1 == index || node->children.child2 == index );
++}
++
++// DynamicTree: version, scalars, then over the full nodeCapacity: the flags, each node's first link
++// (a free node's next, a leaf's shape, an inner node's first child), the inner nodes' second
++// children, and the nodes that do not follow from those (rebuild scratch excluded)
++static void b3SerTree( b3RecBuffer* buf, const b3DynamicTree* tree, const b3World* world )
+ {
+ 	b3SnapW_Bytes( buf, &tree->version, sizeof( uint64_t ) );
+ 	b3SnapW_I32( buf, tree->root );
+@@ -308,15 +362,180 @@ static void b3SerTree( b3RecBuffer* buf, const b3DynamicTree* tree )
+ 	b3SnapW_I32( buf, tree->nodeCapacity );
+ 	b3SnapW_I32( buf, tree->freeList );
+ 	b3SnapW_I32( buf, tree->proxyCount );
+-	if ( tree->nodeCapacity > 0 )
++
++	int capacity = tree->nodeCapacity;
++	if ( capacity == 0 )
+ 	{
+-		b3SnapW_Bytes( buf, tree->nodes, tree->nodeCapacity * (int)sizeof( b3TreeNode ) );
++		return;
+ 	}
++
++	size_t scratchSize = (size_t)capacity * ( 2 * sizeof( int ) + sizeof( uint16_t ) );
++	int* links = (int*)b3Alloc( scratchSize );
++	int* seconds = links + capacity;
++	uint16_t* flags = (uint16_t*)( seconds + capacity );
++	int secondCount = 0;
++	for ( int i = 0; i < capacity; ++i )
++	{
++		const b3TreeNode* node = tree->nodes + i;
++		flags[i] = node->flags;
++		if ( ( node->flags & b3_allocatedNode ) == 0 )
++		{
++			links[i] = node->next;
++		}
++		else if ( node->flags & b3_leafNode )
++		{
++			links[i] = (int)node->userData;
++		}
++		else
++		{
++			links[i] = node->children.child1;
++			seconds[secondCount++] = node->children.child2;
++		}
++	}
++	b3SnapW_Bytes( buf, flags, capacity * (int)sizeof( uint16_t ) );
++	b3SnapW_Bytes( buf, links, capacity * (int)sizeof( int ) );
++	b3SnapW_Bytes( buf, seconds, secondCount * (int)sizeof( int ) );
++	b3Free( links, scratchSize );
++
++	for ( int i = 0; i < capacity; ++i )
++	{
++		const b3TreeNode* node = tree->nodes + i;
++		b3TreeNode derived;
++		if ( ( node->flags & b3_allocatedNode ) != 0 &&
++			 ( b3DeriveNode( world, tree, i, &derived ) == false || memcmp( &derived, node, sizeof( derived ) ) != 0 ||
++			   b3IsParentDerived( tree, i ) == false ) )
++		{
++			b3SnapW_I32( buf, i );
++			b3SnapW_Bytes( buf, node, sizeof( b3TreeNode ) );
++		}
++	}
++	b3SnapW_I32( buf, B3_NULL_INDEX );
+ }
+ 
+-static void b3DesTree( b3SnapReader* r, b3DynamicTree* tree )
++// Fill in `tree->nodes`, all zero, from what b3SerTree wrote. `waiting` is zeroed scratch, one per node.
++static bool b3DesTreeNodes( b3SnapReader* r, b3DynamicTree* tree, const b3World* world, uint8_t* waiting )
+ {
+-	uint64_t version;
++	enum
++	{
++		// Above the count of children a node waits for: it was written whole.
++		b3_writtenWhole = 4
++	};
++
++	int capacity = tree->nodeCapacity;
++	b3TreeNode* nodes = tree->nodes;
++	for ( int i = 0; i < capacity; ++i )
++	{
++		b3SnapR_Bytes( r, &nodes[i].flags, sizeof( uint16_t ) );
++	}
++
++	int innerCount = 0;
++	for ( int i = 0; i < capacity; ++i )
++	{
++		int link = b3SnapR_I32( r );
++		if ( ( nodes[i].flags & b3_allocatedNode ) == 0 )
++		{
++			nodes[i].next = link;
++			continue;
++		}
++		nodes[i].parent = B3_NULL_INDEX;
++		if ( nodes[i].flags & b3_leafNode )
++		{
++			nodes[i].userData = (uint64_t)link;
++		}
++		else
++		{
++			nodes[i].children.child1 = link;
++			waiting[i] = 2;
++			innerCount += 1;
++		}
++	}
++
++	for ( int i = 0; i < capacity; ++i )
++	{
++		if ( waiting[i] == 0 )
++		{
++			continue;
++		}
++		int child1 = nodes[i].children.child1;
++		int child2 = b3SnapR_I32( r );
++		nodes[i].children.child2 = child2;
++		if ( r->ok == false || child1 < 0 || capacity <= child1 || child2 < 0 || capacity <= child2 )
++		{
++			return false;
++		}
++		if ( ( nodes[child1].flags & nodes[child2].flags & b3_allocatedNode ) == 0 )
++		{
++			return false;
++		}
++		nodes[child1].parent = i;
++		nodes[child2].parent = i;
++	}
++
++	for ( ;; )
++	{
++		int index = b3SnapR_I32( r );
++		if ( index == B3_NULL_INDEX )
++		{
++			break;
++		}
++		if ( r->ok == false || index < 0 || capacity <= index )
++		{
++			return false;
++		}
++		b3SnapR_Bytes( r, nodes + index, sizeof( b3TreeNode ) );
++		if ( nodes[index].parent < B3_NULL_INDEX || capacity <= nodes[index].parent )
++		{
++			return false;
++		}
++		waiting[index] |= b3_writtenWhole;
++	}
++	if ( r->ok == false )
++	{
++		return false;
++	}
++
++	// From each leaf up as far as both children are known
++	for ( int i = 0; i < capacity; ++i )
++	{
++		if ( ( nodes[i].flags & ( b3_allocatedNode | b3_leafNode ) ) != ( b3_allocatedNode | b3_leafNode ) )
++		{
++			continue;
++		}
++		int index = i;
++		for ( ;; )
++		{
++			if ( ( waiting[index] & b3_writtenWhole ) == 0 )
++			{
++				b3TreeNode derived;
++				if ( b3DeriveNode( world, tree, index, &derived ) == false )
++				{
++					return false;
++				}
++				nodes[index] = derived;
++			}
++			index = nodes[index].parent;
++			if ( index == B3_NULL_INDEX )
++			{
++				break;
++			}
++			if ( ( waiting[index] & 3 ) == 0 )
++			{
++				return false;
++			}
++			waiting[index] -= 1;
++			if ( ( waiting[index] & 3 ) != 0 )
++			{
++				break;
++			}
++			innerCount -= 1;
++		}
++	}
++	return innerCount == 0;
++}
++
++static void b3DesTree( b3SnapReader* r, b3DynamicTree* tree, const b3World* world )
++{
++	uint64_t version = 0;
+ 	b3SnapR_Bytes( r, &version, sizeof( uint64_t ) );
+ 	int root = b3SnapR_I32( r );
+ 	int nodeCount = b3SnapR_I32( r );
+@@ -324,7 +543,7 @@ static void b3DesTree( b3SnapReader* r, b3DynamicTree* tree )
+ 	int freeList = b3SnapR_I32( r );
+ 	int proxyCount = b3SnapR_I32( r );
+ 
+-	if ( r->ok && b3SnapCheckCount( r, nodeCapacity, (int)sizeof( b3TreeNode ), (int)sizeof( b3TreeNode ) ) == false )
++	if ( r->ok && b3SnapCheckCount( r, nodeCapacity, (int)sizeof( b3TreeNode ), (int)( sizeof( int ) + sizeof( uint16_t ) ) ) == false )
+ 	{
+ 		r->ok = false;
+ 	}
+@@ -357,8 +576,13 @@ static void b3DesTree( b3SnapReader* r, b3DynamicTree* tree )
+ 
+ 	if ( nodeCapacity > 0 )
+ 	{
+-		tree->nodes = (b3TreeNode*)b3Alloc( nodeCapacity * (int)sizeof( b3TreeNode ) );
+-		b3SnapR_Bytes( r, tree->nodes, nodeCapacity * (int)sizeof( b3TreeNode ) );
++		tree->nodes = (b3TreeNode*)b3AllocZeroed( nodeCapacity * sizeof( b3TreeNode ) );
++		uint8_t* waiting = (uint8_t*)b3AllocZeroed( (size_t)nodeCapacity );
++		if ( b3DesTreeNodes( r, tree, world, waiting ) == false )
++		{
++			r->ok = false;
++		}
++		b3Free( waiting, (size_t)nodeCapacity );
+ 	}
+ }
+ 
+@@ -457,6 +681,161 @@ static void b3DesWorldConfig( b3SnapReader* r, b3World* world )
+ 	world->enableSpeculative = ( flags & 0x08u ) != 0;
+ }
+ 
++// Which of a shape's derived fields follow from the rest of the image, and so are left out
++enum
++{
++	b3_shapeFree = 0x1,
++	b3_shapeBoxDerived = 0x2,
++	b3_shapeFatBoxDerived = 0x4,
++	b3_shapeCentroidDerived = 0x8,
++};
++
++// Its box where its body stands now. False if it has no body.
++static bool b3DeriveShapeBox( const b3World* world, const b3Shape* shape, b3AABB* out )
++{
++	if ( shape->bodyId < 0 || world->bodies.count <= shape->bodyId )
++	{
++		return false;
++	}
++	const b3Body* body = world->bodies.data + shape->bodyId;
++	if ( body->setIndex < 0 || world->solverSets.count <= body->setIndex )
++	{
++		return false;
++	}
++	const b3SolverSet* set = world->solverSets.data + body->setIndex;
++	if ( body->localIndex < 0 || set->bodySims.count <= body->localIndex )
++	{
++		return false;
++	}
++	*out = b3ComputeFatShapeAABB( shape, set->bodySims.data[body->localIndex].transform, B3_SPECULATIVE_DISTANCE );
++	return true;
++}
++
++// The box in the broad phase of a shape that has not moved since its box was `shape->aabb`
++static b3AABB b3DeriveShapeFatBox( const b3World* world, const b3Shape* shape )
++{
++	float margin = world->bodies.data[shape->bodyId].type == b3_staticBody ? B3_SPECULATIVE_DISTANCE : shape->aabbMargin;
++	b3Vec3 m = { margin, margin, margin };
++	return (b3AABB){ b3Sub( shape->aabb.lowerBound, m ), b3Add( shape->aabb.upperBound, m ) };
++}
++
++// The struct but for the geometry union, which follows it by kind, and the derived fields
++#define B3_SHAPE_HEAD ( offsetof( b3Shape, aabb ) )
++#define B3_SHAPE_TAIL ( offsetof( b3Shape, material ) )
++#define B3_SHAPE_TAIL_SIZE ( offsetof( b3Shape, capsule ) - offsetof( b3Shape, material ) )
++_Static_assert( offsetof( b3Shape, fatAABB ) == offsetof( b3Shape, aabb ) + sizeof( b3AABB ) &&
++					offsetof( b3Shape, localCentroid ) == offsetof( b3Shape, fatAABB ) + sizeof( b3AABB ) &&
++					offsetof( b3Shape, material ) >= offsetof( b3Shape, localCentroid ) + sizeof( b3Vec3 ),
++				"b3Shape: a field the snapshot does not know of" );
++
++static void b3SerShapeFields( b3RecBuffer* buf, const b3World* world, const b3Shape* src )
++{
++	b3Shape shape = *src;
++	// Null out pointer fields before writing the raw struct
++	shape.materials = NULL;
++	shape.userData = NULL;
++	shape.userShape = NULL;
++
++	uint8_t out[1 + sizeof( b3Shape )];
++	uint8_t form = 0;
++	int n = 1;
++	memcpy( out + n, &shape, B3_SHAPE_HEAD );
++	n += (int)B3_SHAPE_HEAD;
++
++	b3AABB box;
++	bool hasBody = b3DeriveShapeBox( world, src, &box );
++	if ( hasBody && memcmp( &box, &src->aabb, sizeof( box ) ) == 0 )
++	{
++		form |= b3_shapeBoxDerived;
++	}
++	else
++	{
++		memcpy( out + n, &src->aabb, sizeof( b3AABB ) );
++		n += (int)sizeof( b3AABB );
++	}
++
++	if ( hasBody )
++	{
++		box = b3DeriveShapeFatBox( world, src );
++	}
++	if ( hasBody && memcmp( &box, &src->fatAABB, sizeof( box ) ) == 0 )
++	{
++		form |= b3_shapeFatBoxDerived;
++	}
++	else
++	{
++		memcpy( out + n, &src->fatAABB, sizeof( b3AABB ) );
++		n += (int)sizeof( b3AABB );
++	}
++
++	b3Vec3 centroid = b3GetShapeCentroid( src );
++	if ( memcmp( &centroid, &src->localCentroid, sizeof( centroid ) ) == 0 )
++	{
++		form |= b3_shapeCentroidDerived;
++	}
++	else
++	{
++		memcpy( out + n, &src->localCentroid, sizeof( b3Vec3 ) );
++		n += (int)sizeof( b3Vec3 );
++	}
++
++	memcpy( out + n, (const uint8_t*)&shape + B3_SHAPE_TAIL, B3_SHAPE_TAIL_SIZE );
++	n += (int)B3_SHAPE_TAIL_SIZE;
++	out[0] = form;
++	b3SnapW_Bytes( buf, out, n );
++}
++
++// A shape's fields but for its geometry and what b3DeriveShapeFields fills in once it has that.
++// Returns which those are.
++static uint8_t b3DesShapeFields( b3SnapReader* r, b3Shape* dst )
++{
++	uint8_t form = 0;
++	b3SnapR_Bytes( r, &form, 1 );
++	if ( form & b3_shapeFree )
++	{
++		b3SnapR_Bytes( r, &dst->generation, (int)sizeof( dst->generation ) );
++		dst->id = B3_NULL_INDEX;
++		return form;
++	}
++	b3SnapR_Bytes( r, dst, (int)B3_SHAPE_HEAD );
++	if ( ( form & b3_shapeBoxDerived ) == 0 )
++	{
++		b3SnapR_Bytes( r, &dst->aabb, (int)sizeof( b3AABB ) );
++	}
++	if ( ( form & b3_shapeFatBoxDerived ) == 0 )
++	{
++		b3SnapR_Bytes( r, &dst->fatAABB, (int)sizeof( b3AABB ) );
++	}
++	if ( ( form & b3_shapeCentroidDerived ) == 0 )
++	{
++		b3SnapR_Bytes( r, &dst->localCentroid, (int)sizeof( b3Vec3 ) );
++	}
++	b3SnapR_Bytes( r, (uint8_t*)dst + B3_SHAPE_TAIL, (int)B3_SHAPE_TAIL_SIZE );
++	return form;
++}
++
++static bool b3DeriveShapeFields( const b3World* world, b3Shape* dst, uint8_t form )
++{
++	b3AABB box;
++	if ( b3DeriveShapeBox( world, dst, &box ) == false )
++	{
++		return ( form & ( b3_shapeBoxDerived | b3_shapeFatBoxDerived ) ) == 0;
++	}
++	if ( form & b3_shapeBoxDerived )
++	{
++		dst->aabb = box;
++	}
++	if ( form & b3_shapeFatBoxDerived )
++	{
++		dst->fatAABB = b3DeriveShapeFatBox( world, dst );
++	}
++	if ( form & b3_shapeCentroidDerived )
++	{
++		dst->localCentroid = b3GetShapeCentroid( dst );
++	}
++	return true;
++}
++
+ // Shapes carry pointer fields: materials, userData, userShape, and the geometry union.
+ // Serialize the POD scalars with pointers nulled, then the owned materials array, then geometry.
+ // A single material lives inline in the struct image. The name is a fixed array, also inline.
+@@ -468,31 +847,20 @@ static void b3SerShapes( b3RecBuffer* buf, b3World* world, b3Recording* rec )
+ 
+ 	for ( int i = 0; i < count; ++i )
+ 	{
+-		b3Shape shape = world->shapes.data[i];
+-		bool isLive = ( shape.id == i );
+-
+-		// Null out pointer fields before writing the raw struct
+-		shape.materials = NULL;
+-		shape.userData = NULL;
+-		shape.userShape = NULL;
+-		// Zero the geometry union so free-slot images have deterministic bytes
+-		if ( !isLive )
+-		{
+-			memset( &shape.capsule, 0, sizeof( shape.capsule ) );
+-		}
+-		b3SnapW_Bytes( buf, &shape, sizeof( b3Shape ) );
+-
+-		if ( !isLive )
++		const b3Shape* src = world->shapes.data + i;
++		if ( src->id != i )
+ 		{
+-			// Free slot: no materials or geometry
+-			b3SnapW_I32( buf, 0 );	// materialCount
+-			b3SnapW_I32( buf, -1 ); // geometry kind sentinel
++			// Free slot: its next shape is filled in whole, all but the generation
++			uint8_t out[1 + sizeof( src->generation )] = { b3_shapeFree };
++			memcpy( out + 1, &src->generation, sizeof( src->generation ) );
++			b3SnapW_Bytes( buf, out, (int)sizeof( out ) );
+ 			continue;
+ 		}
+ 
++		b3SerShapeFields( buf, world, src );
++
+ 		// Owned material array. Only multi material meshes and compounds have one. A single material
+ 		// already rode along inline in the struct image, so write a zero length for it.
+-		const b3Shape* src = world->shapes.data + i;
+ 		if ( src->materials != NULL )
+ 		{
+ 			b3SnapW_I32( buf, src->materialCount );
+@@ -556,7 +924,7 @@ static void b3SerShapes( b3RecBuffer* buf, b3World* world, b3Recording* rec )
+ static void b3DesShapes( b3SnapReader* r, b3World* world, b3RecReader* rdr )
+ {
+ 	int count = b3SnapR_I32( r );
+-	if ( r->ok && b3SnapCheckCount( r, count, (int)sizeof( b3Shape ), (int)sizeof( b3Shape ) ) == false )
++	if ( r->ok && b3SnapCheckCount( r, count, (int)sizeof( b3Shape ), 1 + (int)sizeof( uint16_t ) ) == false )
+ 	{
+ 		r->ok = false;
+ 	}
+@@ -593,18 +961,26 @@ static void b3DesShapes( b3SnapReader* r, b3World* world, b3RecReader* rdr )
+ 	for ( int i = 0; i < count && r->ok; ++i )
+ 	{
+ 		b3Shape* dst = world->shapes.data + i;
+-		b3SnapR_Bytes( r, dst, sizeof( b3Shape ) );
+-		// Pointer fields were written as NULL; set them cleanly
+-		dst->materials = NULL;
+-		dst->userData = NULL;
+-		dst->userShape = NULL;
+-		memset( &dst->capsule, 0, sizeof( dst->capsule ) );
++		uint8_t form = b3DesShapeFields( r, dst );
++		if ( !r->ok )
++		{
++			break;
++		}
+ 
+-		bool isLive = ( dst->id == i );
++		bool isLive = ( form & b3_shapeFree ) == 0;
++		if ( isLive && dst->id != i )
++		{
++			r->ok = false;
++			break;
++		}
++		if ( !isLive )
++		{
++			continue;
++		}
+ 
+ 		// Carry the renderer handle over when the same shape still occupies this slot. Consumed
+ 		// handles are nulled so the teardown sweep only releases the ones that vanished.
+-		if ( isLive && i < oldShapeCount && savedUserShape != NULL && savedUserShape[i] != NULL &&
++		if ( i < oldShapeCount && savedUserShape != NULL && savedUserShape[i] != NULL &&
+ 			 savedGeneration[i] == dst->generation )
+ 		{
+ 			dst->userShape = savedUserShape[i];
+@@ -619,14 +995,6 @@ static void b3DesShapes( b3SnapReader* r, b3World* world, b3RecReader* rdr )
+ 			break;
+ 		}
+ 
+-		if ( !isLive )
+-		{
+-			// Free slot: matCount=0, geoKind=-1
+-			(void)matCount;
+-			b3SnapR_I32( r ); // consume the geoKind sentinel
+-			continue;
+-		}
+-
+ 		// Owned material array (written before geoKind in serializer). A zero length means the single
+ 		// material is already inline in the restored struct image, so leave materialCount as restored.
+ 		if ( matCount > 0 )
+@@ -738,6 +1106,11 @@ static void b3DesShapes( b3SnapReader* r, b3World* world, b3RecReader* rdr )
+ 				r->ok = false;
+ 				break;
+ 		}
++
++		if ( r->ok && ( geoKind != (int)dst->type || b3DeriveShapeFields( world, dst, form ) == false ) )
++		{
++			r->ok = false;
++		}
+ 	}
+ 
+ 	// Release handles for shapes that are gone or were replaced this restore, so the host pool and any
+@@ -772,6 +1145,15 @@ static void b3SerContacts( b3RecBuffer* buf, b3World* world )
+ 
+ 		// Write raw struct with pointer fields zeroed
+ 		b3Contact copy = *c;
++		if ( !isLive )
++		{
++			// Free slot: its next contact starts from zero, all but the generation
++			copy = ( b3Contact ){ .setIndex = B3_NULL_INDEX,
++								  .colorIndex = B3_NULL_INDEX,
++								  .localIndex = B3_NULL_INDEX,
++								  .contactId = B3_NULL_INDEX,
++								  .generation = c->generation };
++		}
+ 		copy.manifolds = NULL;
+ 		copy.bodySimIndexA = B3_NULL_INDEX;
+ 		copy.bodySimIndexB = B3_NULL_INDEX;
+@@ -1044,7 +1426,7 @@ int b3SerializeWorld( b3World* world, b3RecBuffer* buf, b3Recording* rec )
+ 	b3BroadPhase* bp = &world->broadPhase;
+ 	for ( int t = 0; t < b3_bodyTypeCount; ++t )
+ 	{
+-		b3SerTree( buf, &bp->trees[t] );
++		b3SerTree( buf, &bp->trees[t], world );
+ 	}
+ 	for ( int t = 0; t < b3_bodyTypeCount; ++t )
+ 	{
+@@ -1271,7 +1653,7 @@ bool b3DeserializeIntoShell( const uint8_t* data, int size, b3World* world, b3Re
+ 
+ 		for ( int t = 0; t < b3_bodyTypeCount; ++t )
+ 		{
+-			b3DesTree( r, &bp->trees[t] );
++			b3DesTree( r, &bp->trees[t], world );
+ 		}
+ 		for ( int t = 0; t < b3_bodyTypeCount; ++t )
+ 		{
