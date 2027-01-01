@@ -36,10 +36,10 @@ extern (C) nothrow @nogc
     /// `b3FreeSnapshot`.
     int b3World_SaveSnapshot(b3WorldId worldId, b3SnapshotStore* store, ubyte** outData);
 
-    /// As `b3World_SaveSnapshot`, into the caller's buffer: writes the image to
-    /// `dst` when it holds `capacity` bytes or more and returns the image size
-    /// either way, so a caller whose buffer is too small grows it and saves
-    /// again. The bytes are those `b3World_SaveSnapshot` returns.
+    /// As `b3World_SaveSnapshot`, into the caller's buffer: writes the image
+    /// straight to `dst` and returns its size. When that is more than `capacity`
+    /// nothing past the end of `dst` was written and what it holds is no
+    /// image: the caller grows it and saves again. The bytes are those `b3World_SaveSnapshot` returns.
     int b3World_SaveSnapshotInto(b3WorldId worldId, b3SnapshotStore* store, ubyte* dst, int capacity);
 
     /// Lend the store the geometry in `set`: a saved world's shape that uses
@@ -237,7 +237,7 @@ version (unittest) private ubyte[] saved(b3WorldId world, b3SnapshotStore* store
 }
 
 /// Saving into a caller's buffer gives the same bytes, and a buffer too small
-/// is left alone with the size it needs returned.
+/// is never written past, with the size it needs returned.
 unittest
 {
     auto s = makeScene();
@@ -249,11 +249,15 @@ unittest
 
     trace(s.world, s.boxes, 45);
     const expected = saved(s.world, store);
-    auto room = new ubyte[](expected.length - 1);
-    room[] = 0xAB;
-    assert(b3World_SaveSnapshotInto(s.world, store, room.ptr, cast(int) room.length) == expected.length);
-    foreach (b; room)
-        assert(b == 0xAB);
+    auto room = new ubyte[](expected.length);
+    foreach (short_; [1, 7, 500, expected.length / 2])
+    {
+        room[] = 0xAB;
+        const cap = expected.length - short_;
+        assert(b3World_SaveSnapshotInto(s.world, store, room.ptr, cast(int) cap) == expected.length);
+        foreach (b; room[cap .. $])
+            assert(b == 0xAB);
+    }
     assert(b3World_SaveSnapshotInto(s.world, store, null, 0) == expected.length);
     room = new ubyte[](expected.length + 16);
     assert(b3World_SaveSnapshotInto(s.world, store, room.ptr, cast(int) room.length) == expected.length);
@@ -460,4 +464,45 @@ unittest
         b3DestroyWorld(other);
     assert(b3World_RestoreSnapshot(other, lent, image.ptr, cast(int) image.length));
     assert(trace(other, rebind(s.boxes, other), 120) == expected);
+}
+
+/// A restored world saves the image it was restored from, byte for byte: what
+/// the image leaves out (derived boxes, tree nodes, free slots) comes back as
+/// it was. Bodies destroyed, moved by hand and put to sleep leave free slots,
+/// enlarged boxes and trees out of their usual order behind.
+unittest
+{
+    auto s = makeScene();
+    scope (exit)
+        destroyScene(s);
+    auto store = b3CreateSnapshotStore();
+    scope (exit)
+        b3DestroySnapshotStore(store);
+
+    b3WorldDef wd = b3DefaultWorldDef();
+    const other = b3CreateWorld(&wd);
+    scope (exit)
+        b3DestroyWorld(other);
+
+    void check()
+    {
+        const img = saved(s.world, store);
+        assert(b3World_RestoreSnapshot(other, store, img.ptr, cast(int) img.length));
+        assert(saved(other, store) == img);
+        // Bodies name their world's slot, so compare poses, not ids.
+        const was = trace(s.world, s.boxes, 20);
+        assert(trace(other, rebind(s.boxes, other), 20) == was);
+    }
+
+    check();
+    trace(s.world, s.boxes, 30);
+    foreach (i; [3, 11, 17])
+        b3DestroyBody(s.boxes[i]);
+    s.boxes = s.boxes[0 .. 3] ~ s.boxes[4 .. 11] ~ s.boxes[12 .. 17] ~ s.boxes[18 .. $];
+    check();
+    b3Body_SetTransform(s.boxes[0], b3Vec3(5, 6, 5), b3Quat(b3Vec3(0, 0, 0), 1));
+    b3Body_SetType(s.boxes[1], b3BodyType.b3_staticBody);
+    check();
+    trace(s.world, s.boxes, 600);
+    check();
 }

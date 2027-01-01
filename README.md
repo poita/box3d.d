@@ -214,10 +214,17 @@ b3FreeSnapshot(image, size);
 - The world keeps its id across a restore. Ids from another world are valid
   once their `world0` names the restoring world (`worldId.index1 - 1`).
 - `b3World_SaveSnapshotInto(world, store, dst, capacity)` writes the same image
-  into a buffer the caller keeps between saves, returning its size; when the
-  buffer is too small it writes nothing, and the caller grows it and saves
-  again. The store keeps the serializer's buffer between saves too, so a
-  steady stream of keyframes allocates nothing.
+  straight into a buffer the caller keeps between saves, returning its size;
+  when that is more than `capacity` the buffer holds no image, and the caller
+  grows it and saves again. A steady stream of keyframes allocates nothing.
+- The image leaves out what a restore works out again: the broad-phase trees'
+  boxes and parents, the shapes' boxes, centroids and geometry, and whatever a
+  free shape or contact slot still holds. Each value is compared with its
+  derived one as it is saved, and one that differs in any bit is written whole,
+  so a restored world is the saved one exactly. In a world of some 10,000
+  bodies the compressed image, and the compressed difference between two, came
+  to about 40% of what they were. This lives in the vendored source, as
+  `native/patches/0004-derived-snapshot-fields.patch`.
 - Geometry the store has interned from the same address before (same size and
   creation hash, and the same leading bytes) is not copied, hashed or compared
   again, so a save costs about what its image does, however large the height

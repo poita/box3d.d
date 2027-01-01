@@ -14,6 +14,7 @@
 #include "shape.h"
 #include "world_snapshot.h"
 
+#include <stddef.h>
 #include <string.h>
 
 struct b3SnapshotStore
@@ -27,7 +28,7 @@ struct b3SnapshotStore
 	int slotCount;
 	int slotCapacity;
 
-	// Serializer output, reused by every save so it grows only past the largest image saved.
+	// b3World_SaveSnapshot's output, reused by every save so it grows only past the largest image saved.
 	b3RecBuffer scratch;
 
 	b3Mutex* lock;
@@ -103,47 +104,35 @@ static void b3SyncSlots( b3SnapshotStore* store )
 	store->slotCount = reg->count;
 }
 
-// Serialize `world` into the store's scratch buffer and fill `hdr`; returns the full image size.
-// Caller holds the store lock.
-static size_t b3SerializeToScratch( b3World* world, b3SnapshotStore* store, b3SnapshotHeader* hdr )
+// Append the whole image to `buf`, empty until now: header, the three user-data tables, then the
+// world. Returns its size. Caller holds the store lock.
+static int b3WriteImage( b3World* world, b3SnapshotStore* store, b3RecBuffer* buf )
 {
-	store->scratch.size = 0;
-	b3SerializeWorld( world, &store->scratch, store->rec );
+	b3SnapshotHeader hdr = { 0 };
+	hdr.magic = B3_SNAPSHOT_MAGIC;
+	hdr.bodyCount = world->bodies.count;
+	hdr.shapeCount = world->shapes.count;
+	hdr.jointCount = world->joints.count;
+	b3RecBufAppend( buf, &hdr, (int)sizeof( hdr ) );
+	for ( int i = 0; i < hdr.bodyCount; ++i )
+	{
+		b3RecBufAppend( buf, &world->bodies.data[i].userData, (int)sizeof( void* ) );
+	}
+	for ( int i = 0; i < hdr.shapeCount; ++i )
+	{
+		b3RecBufAppend( buf, &world->shapes.data[i].userData, (int)sizeof( void* ) );
+	}
+	for ( int i = 0; i < hdr.jointCount; ++i )
+	{
+		b3RecBufAppend( buf, &world->joints.data[i].userData, (int)sizeof( void* ) );
+	}
 
-	memset( hdr, 0, sizeof( *hdr ) );
-	hdr->magic = B3_SNAPSHOT_MAGIC;
-	hdr->bodyCount = world->bodies.count;
-	hdr->shapeCount = world->shapes.count;
-	hdr->jointCount = world->joints.count;
-	hdr->imageSize = store->scratch.size;
-
-	size_t tables = ( (size_t)hdr->bodyCount + (size_t)hdr->shapeCount + (size_t)hdr->jointCount ) * sizeof( void* );
-	return sizeof( *hdr ) + tables + (size_t)hdr->imageSize;
-}
-
-// Write the image: header, the three user-data tables, then the scratch buffer.
-// Caller holds the store lock.
-static void b3WriteImage( const b3World* world, const b3SnapshotStore* store, const b3SnapshotHeader* hdr, uint8_t* out )
-{
-	uint8_t* p = out;
-	memcpy( p, hdr, sizeof( *hdr ) );
-	p += sizeof( *hdr );
-	for ( int i = 0; i < hdr->bodyCount; ++i, p += sizeof( void* ) )
+	int imageSize = b3SerializeWorld( world, buf, store->rec );
+	if ( buf->countOnly == false )
 	{
-		memcpy( p, &world->bodies.data[i].userData, sizeof( void* ) );
+		memcpy( buf->data + offsetof( b3SnapshotHeader, imageSize ), &imageSize, sizeof( imageSize ) );
 	}
-	for ( int i = 0; i < hdr->shapeCount; ++i, p += sizeof( void* ) )
-	{
-		memcpy( p, &world->shapes.data[i].userData, sizeof( void* ) );
-	}
-	for ( int i = 0; i < hdr->jointCount; ++i, p += sizeof( void* ) )
-	{
-		memcpy( p, &world->joints.data[i].userData, sizeof( void* ) );
-	}
-	if ( hdr->imageSize > 0 )
-	{
-		memcpy( p, store->scratch.data, (size_t)hdr->imageSize );
-	}
+	return buf->size;
 }
 
 int b3World_SaveSnapshot( b3WorldId worldId, b3SnapshotStore* store, uint8_t** outData )
@@ -151,15 +140,15 @@ int b3World_SaveSnapshot( b3WorldId worldId, b3SnapshotStore* store, uint8_t** o
 	b3World* world = b3GetWorldFromId( worldId );
 	B3_ASSERT( world != NULL && world->locked == false );
 
-	b3SnapshotHeader hdr;
 	b3LockMutex( store->lock );
-	size_t total = b3SerializeToScratch( world, store, &hdr );
-	uint8_t* out = (uint8_t*)b3Alloc( total );
-	b3WriteImage( world, store, &hdr, out );
+	store->scratch.size = 0;
+	int total = b3WriteImage( world, store, &store->scratch );
+	uint8_t* out = (uint8_t*)b3Alloc( (size_t)total );
+	memcpy( out, store->scratch.data, (size_t)total );
 	b3UnlockMutex( store->lock );
 
 	*outData = out;
-	return (int)total;
+	return total;
 }
 
 int b3World_SaveSnapshotInto( b3WorldId worldId, b3SnapshotStore* store, uint8_t* dst, int capacity )
@@ -167,15 +156,12 @@ int b3World_SaveSnapshotInto( b3WorldId worldId, b3SnapshotStore* store, uint8_t
 	b3World* world = b3GetWorldFromId( worldId );
 	B3_ASSERT( world != NULL && world->locked == false );
 
-	b3SnapshotHeader hdr;
+	// Straight into the caller's memory; short of room, it counts what it would have taken.
+	b3RecBuffer buf = { .data = dst, .capacity = dst != NULL ? capacity : 0, .fixed = true };
 	b3LockMutex( store->lock );
-	size_t total = b3SerializeToScratch( world, store, &hdr );
-	if ( dst != NULL && total <= (size_t)capacity )
-	{
-		b3WriteImage( world, store, &hdr, dst );
-	}
+	int total = b3WriteImage( world, store, &buf );
 	b3UnlockMutex( store->lock );
-	return (int)total;
+	return total;
 }
 
 void b3SnapshotStore_SetExternalGeometry( b3SnapshotStore* store, const b3GeometrySet* set )
