@@ -1,5 +1,9 @@
 # box3d.d
 
+> **No longer developed.** The package stays available at v1.6.0, but new work on it happens
+> inside the game it was written for. Box3D itself is at
+> [erincatto/box3d](https://github.com/erincatto/box3d).
+
 Cross-platform [D](https://dlang.org) bindings for [Box3D](https://github.com/erincatto/box3d)
 — Erin Catto's 3D physics engine for games.
 
@@ -7,7 +11,7 @@ Box3D is written in C with a clean C API, which makes these bindings a thin,
 `@nogc nothrow` translation of that API. The C source is vendored and built from
 source, so the package is self-contained: no system Box3D install required.
 
-- **box3d.d version:** 1.5.0
+- **box3d.d version:** 1.6.0
 - **Box3D version:** 0.1.0 (vendored under `native/box3d`)
 - **License:** MIT (both these bindings and Box3D itself)
 - **Precision:** single precision (the default Box3D build)
